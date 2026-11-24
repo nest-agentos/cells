@@ -6,6 +6,7 @@ use crate::{
     projects::runtime::ProjectRuntime,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
@@ -233,6 +234,10 @@ fn metadata(
 ) -> Result<(Value, usize), Error> {
     let (size, prefix, tail) = metadata_window(file)?;
     let mut session = json!({"id":id,"title":"","cwd":null,"status":"notLoaded","createdAt":null,"updatedAt":null,"resumable":true,"owned":false,"archived":false});
+    let stat = file.metadata()?;
+    let identity = format!("{}:{}:{}:{}:{}:{}:{}", stat.dev(), stat.ino(), stat.len(), stat.mtime(),
+        stat.mtime_nsec(), stat.ctime(), stat.ctime_nsec());
+    session["historyRevision"] = json!(format!("{:x}", Sha256::digest(identity.as_bytes())));
     for (_, record) in lines(&prefix, 0)?
         .into_iter()
         .chain(lines(&tail, size.saturating_sub(65536))?)
@@ -368,12 +373,17 @@ pub fn read(
     file.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
     (&mut file).take(end - start).read_to_end(&mut bytes)?;
+    if args["digestProjection"] == true && !bytes.is_empty() && bytes.last() != Some(&b'\n') {
+        return Err(Error::conflict("CLAUDE_HISTORY_INCOMPLETE"));
+    }
     let mut records = lines(&bytes, start)?;
-    assign_turns(
-        &mut records,
-        prior_turn(&mut file, start, config, runtime, entry)?,
-    );
-    page(config, runtime, entry, records, end)
+    let (prior, context_bytes) = prior_turn(&mut file, start, config, runtime, entry)?;
+    assign_turns(&mut records, prior);
+    let mut result = page(config, runtime, entry, records, end)?;
+    if args["digestProjection"] == true {
+        result["scan"] = json!({"historyBytes":bytes.len(), "contextBytes":context_bytes});
+    }
+    Ok(result)
 }
 fn page(
     config: &ProfileConfig,
@@ -455,9 +465,9 @@ fn prior_turn(
     config: &ProfileConfig,
     runtime: Option<&ProjectRuntime>,
     entry: &Entry,
-) -> Result<Value, Error> {
+) -> Result<(Value, usize), Error> {
     if end == 0 {
-        return Ok(Value::Null);
+        return Ok((Value::Null, 0));
     }
     let start = end.saturating_sub(1024 * 1024);
     file.seek(SeekFrom::Start(start))?;
@@ -466,10 +476,10 @@ fn prior_turn(
     for (_, record) in lines(&bytes, start)?.into_iter().rev() {
         authorize_record(config, runtime, entry, &record)?;
         if is_user(&record) {
-            return Ok(record["uuid"].clone());
+            return Ok((record["uuid"].clone(), bytes.len()));
         }
     }
-    Ok(Value::Null)
+    Ok((Value::Null, bytes.len()))
 }
 fn items(record: &Value) -> Value {
     if record["isSidechain"] == true

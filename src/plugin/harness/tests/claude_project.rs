@@ -85,6 +85,7 @@ async fn verify_history(state: &Arc<State>, alice: usize, args: &Value) {
         assert_eq!(read["turns"][0]["items"][0]["type"], "userMessage");
         assert_eq!(read["session"]["owned"], false);
         assert_eq!(read["session"]["cwd"],session["cwd"]);
+        assert!(read["session"]["historyRevision"].as_str().is_some_and(|revision| revision.len() == 64));
         if session["id"]=="44444444-4444-4444-8444-444444444444" {assert!(session["cwd"].as_str().unwrap().ends_with("nested/deep"));}
     }
 }
@@ -106,6 +107,29 @@ async fn claude_template_reads_native_and_virtual_project_history_without_adopti
     let args =
         json!({"profileId":"claude","projectId":project["id"],"revision":project["revision"]});
     verify_history(&state, alice, &args).await;
+    let harness = state.services.require::<cells::harness::Harnesses>().unwrap();
+    let mut digest_args = args.clone();
+    digest_args["sessionId"] = json!("11111111-1111-4111-8111-111111111111");
+    digest_args["metadataOnly"] = json!(true);
+    let digest = harness.project_call(&state, alice, "harness_session_digest", digest_args.clone()).await.unwrap();
+    let revision = digest["revision"].as_str().unwrap();
+    assert!(digest["session"]["historyRevision"].as_str().is_some());
+    digest_args["metadataOnly"] = json!(false);
+    digest_args["expectedRevision"] = json!(revision);
+    let full = harness.project_call(&state, alice, "harness_session_digest", digest_args.clone()).await.unwrap();
+    assert!(full["scan"]["historyBytes"].as_u64().is_some_and(|bytes| bytes > 0));
+    assert_eq!(full["messages"][0]["text"], "Project history fixture");
+    use std::io::Write;
+    let cwd = root.path().join("docs").display().to_string();
+    let key: String = cwd.chars().map(|c| if c.is_ascii_alphanumeric() {c} else {'-'}).collect();
+    let transcript = root.path().join("native/projects").join(key).join("11111111-1111-4111-8111-111111111111.jsonl");
+    writeln!(std::fs::OpenOptions::new().append(true).open(&transcript).unwrap(), "{{}}").unwrap();
+    digest_args["expectedRevision"] = json!(revision);
+    assert!(harness.project_call(&state, alice, "harness_session_digest", digest_args).await.is_err());
+    write!(std::fs::OpenOptions::new().append(true).open(transcript).unwrap(), "{{").unwrap();
+    let incomplete = json!({"profileId":"claude","projectId":project["id"],"revision":project["revision"],
+        "sessionId":"11111111-1111-4111-8111-111111111111"});
+    assert!(harness.project_call(&state, alice, "harness_session_digest", incomplete).await.is_err());
     let bob = state.auth.index("bob").unwrap();
     assert!(state
         .services
