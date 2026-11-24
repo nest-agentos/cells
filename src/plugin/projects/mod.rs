@@ -12,6 +12,7 @@ pub(crate) mod native;
 mod search;
 pub mod service;
 mod source_paths;
+mod path_resolution;
 pub(crate) mod context;
 mod store;
 mod watch;

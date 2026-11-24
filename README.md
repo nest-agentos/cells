@@ -353,6 +353,8 @@ MCP 提供 project_roots/list/read/register/configure/exec；harness 工具增�
 
 ### 项目与原生会话搜索
 
+`project_resolve_path` 在当前 projectId/revision 和授权下解析绝对运行时或物理位置，返回项目相对文件路径、匹配类型及目录长度；目录边界取最具体匹配，遮蔽和符号链接限制沿用项目文件访问。该接口不授予文件读取能力；实际打开仍须通过项目文件协议。`projectPathResolution=2` 表示回执同时包含当前项目绑定；版本 1 需要单独读取绑定。
+
 `project_search` 接收 projectId/revision/query/mode（name/path/content）及可选项目相对 directory。发现描述的 fileSearch 仅在隔离执行和 `/usr/bin/rg` 可用时声明；执行使用固定 argv、字面/忽略大小写（支持换行）匹配、只读 pinned 项目视图，无网络和 symlink 跟随，保留嵌套 mount 遮蔽并排除 gitignore、隐藏、私有及原生 home。上限为 100 条、2 MiB 单记录/单文件、16 MiB 扫描输出、10 秒、4 并发；流式解析时先筛选目录再截断结果，超额明确 truncated。fileSearchVersion=2 表示名称与目录范围契约。无匹配与进程/隔离错误分别返回；取消回收子进程。
 
 文件 discovery metadata 与原生 profile 的 `searchKeywords: true` 声明多关键字 AND：横向空白分词、顺序不限、忽略大小写，所有词须命中同一名称/路径、文件行或原生消息。显式换行仍为字面多行片段。文件内容只启动一次 rg，以最长字面词筛选候选，收集器验证全部词后再计入 100 条上限；多词时不按单个词的 rg `--max-count` 提前截断。Codex、Claude Code、DSH 的结构化历史共用同一匹配规则，私有上下文和角色筛选继续生效。

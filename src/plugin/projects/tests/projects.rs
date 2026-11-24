@@ -1274,3 +1274,51 @@ async fn verify_failed_legacy_draft(state:&Arc<State>,project:&Value,draft:&Valu
     assert_eq!(fresh["record"]["state"],"draft");
     assert_eq!(call(state,0,"project_client_state",json!({"projectId":project["id"],"revision":project["revision"],"action":"read","key":format!("{}/recovery","a".repeat(64))})).await.unwrap_err().code,"HARNESS_SESSION_RETIRED");
 }
+
+#[tokio::test]
+async fn resolve_paths_obeys_revision_mounts_and_symlinks() {
+    let root = tempfile::tempdir().unwrap();
+    let config = deployment(root.path());
+    std::fs::write(root.path().join("exports/group/existing/file.rs"), "one\ntwo\n").unwrap();
+    std::fs::write(root.path().join("reference/mounted.rs"), "mounted").unwrap();
+    std::fs::write(root.path().join("exports/group/existing/ref/hidden.rs"), "hidden").unwrap();
+    std::os::unix::fs::symlink(root.path().join("reference/mounted.rs"), root.path().join("exports/group/existing/escape")).unwrap();
+    let state = State::from_config(&config).unwrap();
+    let original = register(&state, "group/existing", false).await;
+    let project = call(&state, 0, "project_configure", json!({"projectId":original["id"],"revision":original["revision"],"name":"Notes","mounts":[{"alias":"reference","path":"","at":"/workspace/ref","access":"ro"}]})).await.unwrap()["project"].clone();
+    let resolve = |path: String, revision: Value| call(&state, 0, "project_resolve_path", json!({"projectId":project["id"],"revision":revision,"path":path,"requestId":"fixture-path"}));
+    let physical = root.path().join("exports/group/existing/file.rs").to_str().unwrap().to_string();
+    for path in [physical, "/workspace/file.rs".into(), format!("/projects/{}/file.rs",project["id"].as_str().unwrap())] {
+        let resolved = resolve(path, project["revision"].clone()).await.unwrap();
+        assert_eq!(resolved["path"], "file.rs");
+        assert_eq!(resolved["project"]["id"], project["id"]);
+        assert_eq!(resolved["project"]["revision"], project["revision"]);
+    }
+    assert_eq!(resolve(root.path().join("reference/mounted.rs").to_str().unwrap().into(), project["revision"].clone()).await.unwrap()["path"], "ref/mounted.rs");
+    let alias = root.path().join("exports/group/existing/ref/mounted.rs");
+    assert_eq!(resolve(alias.to_str().unwrap().into(), project["revision"].clone()).await.unwrap()["path"], "ref/mounted.rs");
+    let hidden = root.path().join("exports/group/existing/ref/hidden.rs");
+    assert!(resolve(hidden.to_str().unwrap().into(), project["revision"].clone()).await.is_err());
+    for path in ["/etc/passwd", "/workspace/../reference/mounted.rs", "/workspace/escape", "/workspace/missing"] {
+        assert!(resolve(path.into(), project["revision"].clone()).await.is_err());
+    }
+    assert!(resolve("/workspace/file.rs".into(), original["revision"].clone()).await.is_err());
+}
+
+#[tokio::test]
+async fn resolve_path_rechecks_current_principal_and_revoked_export() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = deployment(root.path()); config.token = None;
+    config.principals = ["owner", "bob"].into_iter().map(|id| serde_json::from_value(json!({"id":id,"token":format!("{id}-local-fixture-0123456789abcdef")})).unwrap()).collect();
+    config.harnesses[0].principal_id = Some("owner".into());
+    config.exports[0].grants = vec![serde_json::from_value(json!({"principal":"owner","access":"rw","execute":true})).unwrap()];
+    std::fs::write(root.path().join("exports/group/existing/file.rs"), "fixture").unwrap();
+    let state = State::from_config(&config).unwrap();
+    let project = register(&state, "group/existing", false).await;
+    let args = json!({"projectId":project["id"],"revision":project["revision"],"path":"/workspace/file.rs","requestId":"fixture-request"});
+    assert!(call(&state,0,"project_resolve_path",args.clone()).await.is_ok());
+    assert!(call(&state,1,"project_resolve_path",args.clone()).await.is_err());
+    drop(state); config.exports[0].grants.clear();
+    let state = State::from_config(&config).unwrap();
+    assert!(call(&state,0,"project_resolve_path",args).await.is_err());
+}
