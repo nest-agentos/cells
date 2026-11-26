@@ -165,6 +165,7 @@ pub async fn call(
             Ok(json!({"forgotten":id}))
         }
         "project_exec" => execute(state, identity, service, args).await,
+        "project_resolve_path" => super::path_resolution::resolve(state, identity, &args),
         "project_search" => super::search::search(state, identity, args).await,
         _ => Err(Error::unsupported()),
     }
