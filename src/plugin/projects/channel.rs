@@ -261,6 +261,47 @@ impl Channels {
             self.agent_inner(token, method, args)
         })
     }
+    /// Read the frozen skill grants using the same token and scope fence as session tools.
+    pub fn skill_projection(&self, token: &str) -> Result<Value, Error> {
+        match self.agent(token, "skills_projection", &json!({})) {
+            Ok(value) if value.is_array() => Ok(value),
+            Ok(_) => Err(Error::invalid()),
+            Err(error) => Err(error),
+        }
+    }
+    /// Read metadata only while the project, workspace, scope and native session are bound.
+    pub fn bound_skill_projection(&self, project:&str, cwd:&str, scope:&str, session:&str)->Result<Value,Error> {
+        self.7.with(&json!([project,cwd]).to_string(),||{
+            let token:Option<String>=self.0.lock().map_err(storage)?.query_row(
+                "SELECT token FROM scopes WHERE project=?1 AND cwd=?2 AND id=?3 AND json_extract(execution,'$.sessionId')=?4 AND closed=0 AND expires_at>unixepoch()*1000",
+                params![project,cwd,scope,session],|row|row.get(0)).optional().map_err(storage)?;
+            let token=token.ok_or_else(||Error::forbidden("CHANNEL_SESSION_SCOPE_CHANGED"))?;
+            self.agent_inner(&token,"skills_projection",&json!({}))
+        })
+    }
+    /// Internal token lookup; callers must never return it over the project API.
+    pub(crate) fn bound_skill_token(&self,project:&str,cwd:&str,scope:&str,session:&str)->Result<String,Error> {
+        self.7.with(&json!([project,cwd]).to_string(),||{
+            self.0.lock().map_err(storage)?.query_row(
+                "SELECT token FROM scopes WHERE project=?1 AND cwd=?2 AND id=?3 AND json_extract(execution,'$.sessionId')=?4 AND closed=0 AND expires_at>unixepoch()*1000",
+                params![project,cwd,scope,session],|row|row.get(0)).optional().map_err(storage)?
+                .ok_or_else(||Error::forbidden("CHANNEL_SESSION_SCOPE_CHANGED"))
+        })
+    }
+    /// Match both host-assigned origin and skill URI; names never confer access.
+    pub fn skill_authorized(&self, token: &str, server: &str, uri: &str) -> Result<bool, Error> {
+        let projection = self.skill_projection(token)?;
+        Ok(projection.as_array().unwrap().iter().any(|grant|
+            grant["serverId"].as_str() == Some(server) && grant["uri"].as_str() == Some(uri)))
+    }
+    /// Resource access requires an exact entry in the authorized skill's retained manifest.
+    pub fn skill_resource_authorized(&self, token: &str, server: &str, skill_uri: &str, uri: &str) -> Result<bool, Error> {
+        let projection = self.skill_projection(token)?;
+        Ok(projection.as_array().unwrap().iter().any(|grant|
+            grant["serverId"].as_str()==Some(server) && grant["uri"].as_str()==Some(skill_uri)
+            && grant["resources"].as_array().is_some_and(|resources|
+                resources.iter().any(|resource| resource["uri"].as_str()==Some(uri)))))
+    }
     fn agent_inner(&self, token: &str, method: &str, args: &Value) -> Result<Value, Error> {
         let (project, scope, execution): (String, String, String) = {
             let db = self.0.lock().map_err(storage)?;
@@ -271,6 +312,10 @@ impl Channels {
         tx.execute("INSERT INTO scopes(project,id,execution,expires_at) VALUES(?1,?2,?3,0) ON CONFLICT(project,id) DO UPDATE SET execution=excluded.execution",params![project,scope,execution]).map_err(storage)?;
         let snapshot:String=tx.query_row("SELECT body FROM snapshots WHERE project=?1 AND scope=?2",params![project,scope],|r|r.get(0)).map_err(storage)?;
         let result = match method {
+            "skills_projection" => {
+                let snapshot: Value = serde_json::from_str(&snapshot).map_err(storage)?;
+                snapshot.get("skillProjection").cloned().unwrap_or_else(||json!([]))
+            }
             "session_context" => {
                 let section = args["section"].as_str().unwrap_or("index");
                 let snapshot: Value = serde_json::from_str(&snapshot).map_err(storage)?;

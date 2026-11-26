@@ -23,8 +23,28 @@ pub async fn endpoint(AxumState(state): AxumState<Arc<State>>, headers: HeaderMa
     if version != Some("2026-07-28") || headers.get("mcp-protocol-version").and_then(|h|h.to_str().ok()) != version
         || headers.get("mcp-method").and_then(|h|h.to_str().ok()) != Some(method) {return Err(Error::invalid());}
     let result = match method {
-        "server/discover" => json!({"resultType":"complete","ttlMs":0,"cacheScope":"private","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"cells-session","version":env!("CARGO_PKG_VERSION")}}}),
+        "server/discover" => json!({"resultType":"complete","ttlMs":0,"cacheScope":"private","supportedVersions":["2026-07-28"],"capabilities":{"tools":{},"resources":{},"extensions":{"io.modelcontextprotocol/skills":{}}},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"cells-session","version":env!("CARGO_PKG_VERSION")}}}),
         "tools/list" => json!({"resultType":"complete","ttlMs":0,"cacheScope":"private","tools":tools()}),
+        "skills/list" | "skills/get" | "resources/list" | "resources/templates/list" => {
+            match super::agent_skills::call(&state,token(&headers).unwrap(),method,&body["params"]) {
+                Ok(Some(value))=>value,
+                Ok(None)=>return Ok(Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Invalid skill or cursor"}})).into_response()),
+                Err(_)=>return Ok(Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":"Skill metadata unavailable"}})).into_response()),
+            }
+        }
+        "resources/read" => {
+            let uri=body["params"]["uri"].as_str().unwrap_or("");
+            let started=std::time::Instant::now();
+            let result=super::agent_skills::read(&state,token(&headers).unwrap(),uri).await;
+            crate::core::events::emit(if result.is_err(){crate::core::events::Level::Warn}else{crate::core::events::Level::Info},"channel.skill.read",
+                json!({"operation":"skills.resource.read","stage":"read.verify","result":if matches!(&result,Ok(Some(_))){"success"}else{"failure"},"code":result.as_ref().err().map(|error|error.code).or_else(||if matches!(&result,Ok(None)){Some("SKILL_RESOURCE_UNKNOWN")}else{None}),"elapsedMs":started.elapsed().as_millis()}));
+            match result {
+                Ok(Some(value))=>value,
+                Ok(None)=>return Ok(Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Unknown resource"}})).into_response()),
+                Err(error) if ["EINVAL","EACCES","EROFS","ENOENT","PROJECT_REVISION_CHANGED"].contains(&error.code)=>return Ok(Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Unknown resource"}})).into_response()),
+                Err(_)=>return Ok(Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":"Resource unavailable or verification failed"}})).into_response()),
+            }
+        }
         "ping" => json!({"resultType":"complete"}),
         "tools/call" => {
             execute(&state,&headers,&body["params"],true)?

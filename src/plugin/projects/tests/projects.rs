@@ -58,8 +58,11 @@ async fn channel_relative_paths_follow_runtime_configuration_and_keep_legacy_cli
         let relative = "_nestos/kanban/conversations/check";
         let physical = root.path().join("exports/group/existing").join(relative);
         std::fs::create_dir_all(&physical).unwrap();
+        let bytes=b"verified skill";std::fs::write(physical.join("SKILL.md"),bytes).unwrap();
         std::os::unix::fs::symlink(root.path().join("reference"), root.path().join("exports/group/existing/escape")).unwrap();
         let mut config = deployment(root.path());
+        let server_id=if isolation==cells::projects::model::Isolation::None {"node-two"} else {"node-one"};
+        config.server_id=Some(server_id.into());
         config.projects.as_mut().unwrap().isolation = isolation;
         config.projects.as_mut().unwrap().network = true;
         config.projects.as_mut().unwrap().channel_endpoint = Some("http://127.0.0.1:8787/v1/channel/mcp".into());
@@ -70,8 +73,12 @@ async fn channel_relative_paths_follow_runtime_configuration_and_keep_legacy_cli
         let runtime = ProjectRuntime::new(&state,0,stored).unwrap();
         let expected = format!("{}/{relative}",runtime.cwd());
         assert_eq!(runtime.channel_directory(relative).unwrap(),expected);
+        use sha2::Digest;
+        let grant=json!({"serverId":server_id,"uri":"skill://example/SKILL.md","source":{"projectId":project["id"],"revision":project["revision"],"mountId":"home"},
+            "frontmatter":{"name":"example","description":"Example"},"resources":[{"uri":"skill://example/SKILL.md","path":format!("{relative}/SKILL.md"),"size":bytes.len(),"digest":format!("sha256:{:x}",sha2::Sha256::digest(bytes))}]});
+        let mut foreign=grant.clone();foreign["serverId"]=json!(if server_id=="node-one"{"node-two"}else{"node-one"});foreign["uri"]=json!("skill://other/SKILL.md");foreign["resources"][0]["uri"]=json!("skill://other/SKILL.md");
         let mut args = json!({"projectId":project["id"],"revision":project["revision"],"scopeId":"channel-test",
-            "cwd":relative,"endpoint":"http://localhost/v1/channel/mcp","snapshot":{"context":{}}});
+            "cwd":relative,"endpoint":"http://localhost/v1/channel/mcp","snapshot":{"context":{},"skillProjection":[grant,foreign]}});
         assert_eq!(call(&state,0,"project_channel_open",args.clone()).await.unwrap()["accepted"],true);
         for cwd in [relative.to_string(),format!("/projects/{}/{relative}",project["id"].as_str().unwrap()),expected] {
             args["cwd"] = json!(cwd);
@@ -81,6 +88,31 @@ async fn channel_relative_paths_follow_runtime_configuration_and_keep_legacy_cli
         let channel = state.services.require::<cells::projects::ProjectService>().unwrap().channels.config(
             project["id"].as_str().unwrap(),&runtime.working_directory(relative).unwrap(),&runtime.project.owner).unwrap().unwrap();
         assert_eq!(channel["mcp_servers.cells_session"]["url"],"http://127.0.0.1:8787/v1/channel/mcp");
+        let service=state.services.require::<cells::projects::ProjectService>().unwrap();
+        let id=project["id"].as_str().unwrap();
+        let cwd=runtime.working_directory(relative).unwrap();
+        service.channels.bind(id,&cwd,"native-one").unwrap();
+        let metadata=json!({"projectId":id,"revision":project["revision"],"scopeId":"channel-test","cwd":relative,"nativeSessionId":"native-one","skillsMetadata":true});
+        let result=call(&state,0,"project_channel_messages",metadata.clone()).await.unwrap();
+        assert_eq!(result["skills"].as_array().unwrap().len(),1);
+        assert_eq!(result["skills"][0]["uri"],"skill://example/SKILL.md");
+        assert!(result["skills"][0]["resources"][0].get("path").is_none());
+        assert!(result.get("token").is_none());
+        let mut resource=metadata.clone();resource["skillsMetadata"]=json!(false);resource["skillResourceUri"]=json!("skill://example/SKILL.md");
+        assert_eq!(call(&state,0,"project_channel_messages",resource.clone()).await.unwrap()["contents"][0]["text"],"verified skill");
+        let mut wrong_resource=resource.clone();wrong_resource["skillResourceUri"]=json!("skill://example/private.md");
+        assert!(call(&state,0,"project_channel_messages",wrong_resource).await.is_err());
+        let mut foreign_resource=resource.clone();foreign_resource["skillResourceUri"]=json!("skill://other/SKILL.md");
+        assert!(call(&state,0,"project_channel_messages",foreign_resource).await.is_err());
+        let mut wrong_session=resource.clone();wrong_session["nativeSessionId"]=json!("native-other");
+        assert!(call(&state,0,"project_channel_messages",wrong_session).await.is_err());
+        for (key,value) in [("nativeSessionId",json!("native-other")),("scopeId",json!("other")),("cwd",json!("group")),("revision",json!(999))] {
+            let mut wrong=metadata.clone();wrong[key]=value;
+            assert!(call(&state,0,"project_channel_messages",wrong).await.is_err());
+        }
+        service.channels.close(id,"channel-test").unwrap();
+        assert!(call(&state,0,"project_channel_messages",metadata).await.is_err());
+        assert!(call(&state,0,"project_channel_messages",resource).await.is_err());
         for cwd in ["../reference","/etc/passwd","/projects/another/work","escape/child",""] {
             args["cwd"] = json!(cwd);
             assert!(call(&state,0,"project_channel_open",args.clone()).await.is_err());

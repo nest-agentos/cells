@@ -34,6 +34,77 @@ fn request(token: Option<&str>, method: &str, mut params: Value) -> Request<Body
         .unwrap()
 }
 
+#[tokio::test]
+async fn skill_projection_follows_scope_token_and_revocation() {
+    let (root,state)=support::fixture();
+    let project=projects::call(&state,state.auth.index("alice").unwrap(),"project_register",json!({"name":"skills-scope","alias":"docs","path":"","access":"rw","mounts":[]})).await.unwrap()["project"].clone();
+    let service=state.services.require::<projects::ProjectService>().unwrap();
+    let id=project["id"].as_str().unwrap();
+    let first=format!("/projects/{id}/first");let second=format!("/projects/{id}/second");
+    let file=root.path().join("docs/skill.md");let content=b"skill bytes";std::fs::write(&file,content).unwrap();
+    let nested=root.path().join("docs/nested.md");let nested_bytes=b"nested skill";std::fs::write(nested,nested_bytes).unwrap();
+    use sha2::Digest;
+    let grant=json!({"moduleId":"example","moduleVersion":"1","serverId":"server","uri":"skill://example/SKILL.md","source":{"projectId":id,"revision":project["revision"],"mountId":"docs"},"frontmatter":{"name":"example","description":"Example","metadata":{"version":"1"}},"resources":[{"uri":"skill://example/SKILL.md","digest":format!("sha256:{:x}",sha2::Sha256::digest(content)),"size":content.len(),"path":"skill.md"},{"uri":"skill://example/nested/SKILL.md","digest":format!("sha256:{:x}",sha2::Sha256::digest(nested_bytes)),"size":nested_bytes.len(),"path":"nested.md"}]});
+    let dynamic=json!({"moduleId":"example","moduleVersion":"1","serverId":"server","uri":"skill://dynamic/SKILL.md","source":{"projectId":id,"revision":project["revision"],"mountId":"docs"},"frontmatter":{"name":"dynamic","description":"Dynamic"},"resources":"dynamic"});
+    service.channels.create(id,&json!({"scopeId":"one","cwd":first,"snapshot":{"skillProjection":[grant,dynamic]}})).unwrap();
+    service.channels.create(id,&json!({"scopeId":"two","cwd":second,"snapshot":{"task":{}}})).unwrap();
+    let third=format!("/projects/{id}/third");let mut stale=grant.clone();stale["source"]["revision"]=json!(999);
+    service.channels.create(id,&json!({"scopeId":"stale","cwd":third,"snapshot":{"skillProjection":[stale]}})).unwrap();
+    let first_config=service.channels.config(id,&first,"alice").unwrap().unwrap();
+    let second_config=service.channels.config(id,&second,"alice").unwrap().unwrap();
+    let third_config=service.channels.config(id,&third,"alice").unwrap().unwrap();
+    let token=|config:&Value|config["mcp_servers.cells_session"]["http_headers"]["Authorization"].as_str().unwrap().strip_prefix("Bearer ").unwrap().to_owned();
+    let one=token(&first_config);let two=token(&second_config);let stale_token=token(&third_config);
+    assert_eq!(service.channels.skill_projection(&one).unwrap(),json!([grant,dynamic]));
+    assert_eq!(service.channels.skill_projection(&two).unwrap(),json!([]));
+    assert!(service.channels.skill_authorized(&one,"server","skill://example/SKILL.md").unwrap());
+    assert!(!service.channels.skill_authorized(&one,"other","skill://example/SKILL.md").unwrap());
+    assert!(!service.channels.skill_authorized(&two,"server","skill://example/SKILL.md").unwrap());
+    assert!(service.channels.skill_resource_authorized(&one,"server","skill://example/SKILL.md","skill://example/SKILL.md").unwrap());
+    assert!(!service.channels.skill_resource_authorized(&one,"server","skill://example/SKILL.md","skill://example/private.md").unwrap());
+    assert!(!service.channels.skill_resource_authorized(&one,"other","skill://example/SKILL.md","skill://example/SKILL.md").unwrap());
+    assert!(!service.channels.skill_resource_authorized(&two,"server","skill://example/SKILL.md","skill://example/SKILL.md").unwrap());
+    let mut call=request(Some(&one),"tools/call",json!({"name":"session_context","arguments":{"section":"skillProjection"}}));
+    *call.uri_mut()="/v1/channel/mcp".parse().unwrap();
+    let (_,value)=response(&state,call).await;
+    assert_eq!(value["result"]["structuredContent"],json!([grant,dynamic]));
+    let mut list=request(Some(&one),"skills/list",json!({}));*list.uri_mut()="/v1/channel/mcp".parse().unwrap();
+    let (_,value)=response(&state,list).await;
+    assert_eq!(value["result"]["skills"][0]["frontmatter"]["metadata"]["version"],"1");
+    assert!(value["result"]["skills"][0]["resources"][0].get("path").is_none());
+    let mut discover=request(Some(&one),"server/discover",json!({}));*discover.uri_mut()="/v1/channel/mcp".parse().unwrap();
+    let (_,value)=response(&state,discover).await;
+    assert!(value["result"]["capabilities"]["resources"].is_object());
+    assert_eq!(value["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/skills"],json!({}));
+    let mut listing=request(Some(&one),"resources/list",json!({}));*listing.uri_mut()="/v1/channel/mcp".parse().unwrap();
+    let (_,value)=response(&state,listing).await;assert_eq!(value["result"]["resources"][0]["uri"],"skill://example/SKILL.md");
+    let mut get_allowed=request(Some(&one),"skills/get",json!({"uri":"skill://example/SKILL.md"}));*get_allowed.uri_mut()="/v1/channel/mcp".parse().unwrap();
+    let (_,value)=response(&state,get_allowed).await;assert_eq!(value["result"]["skill"]["uri"],"skill://example/SKILL.md");
+    let mut get_dynamic=request(Some(&one),"skills/get",json!({"uri":"skill://dynamic/SKILL.md"}));*get_dynamic.uri_mut()="/v1/channel/mcp".parse().unwrap();
+    let (_,value)=response(&state,get_dynamic).await;assert_eq!(value["result"]["skill"]["resources"],"dynamic");
+    let mut nested_skill=request(Some(&one),"skills/get",json!({"uri":"skill://example/nested/SKILL.md"}));*nested_skill.uri_mut()="/v1/channel/mcp".parse().unwrap();
+    let (_,value)=response(&state,nested_skill).await;assert_eq!(value["error"]["code"],-32602);
+    let mut get=request(Some(&two),"skills/get",json!({"uri":"skill://example/SKILL.md"}));*get.uri_mut()="/v1/channel/mcp".parse().unwrap();
+    let (_,value)=response(&state,get).await;assert_eq!(value["error"]["code"],-32602);
+    let mut stale_get=request(Some(&stale_token),"skills/get",json!({"uri":"skill://example/SKILL.md"}));*stale_get.uri_mut()="/v1/channel/mcp".parse().unwrap();
+    let (_,value)=response(&state,stale_get).await;assert_eq!(value["error"]["code"],-32602);
+    let read=|token:&str,uri:&str|{let mut req=request(Some(token),"resources/read",json!({"uri":uri}));*req.uri_mut()="/v1/channel/mcp".parse().unwrap();req};
+    let (_,value)=response(&state,read(&one,"skill://example/SKILL.md")).await;
+    assert_eq!(value["result"]["contents"][0]["text"],"skill bytes");
+    let (_,value)=response(&state,read(&one,"skill://example/nested/SKILL.md")).await;assert_eq!(value["result"]["contents"][0]["text"],"nested skill");
+    let (_,value)=response(&state,read(&two,"skill://example/SKILL.md")).await;assert_eq!(value["error"]["code"],-32602);
+    let (_,value)=response(&state,read(&one,"skill://dynamic/SKILL.md")).await;assert_eq!(value["error"]["code"],-32602);
+    let (_,value)=response(&state,read(&stale_token,"skill://example/SKILL.md")).await;assert_eq!(value["error"]["code"],-32602);
+    std::fs::write(&file,b"skill bYtes").unwrap();
+    let (_,value)=response(&state,read(&one,"skill://example/SKILL.md")).await;assert_eq!(value["error"]["code"],-32603);
+    std::fs::write(&file,b"short").unwrap();
+    let (_,value)=response(&state,read(&one,"skill://example/SKILL.md")).await;assert_eq!(value["error"]["code"],-32603);
+    let (_,value)=response(&state,read(&one,"skill://example/private.md")).await;assert_eq!(value["error"]["code"],-32602);
+    service.channels.close(id,"one").unwrap();
+    assert!(service.channels.skill_projection(&one).is_err());
+    assert_eq!(service.channels.skill_projection(&two).unwrap(),json!([]));
+}
+
 async fn response(state: &Arc<State>, request: Request<Body>) -> (StatusCode, Value) {
     let response = cells::router(state.clone(), &[])
         .unwrap()

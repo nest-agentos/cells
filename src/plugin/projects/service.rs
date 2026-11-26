@@ -90,6 +90,13 @@ impl ProjectService {
         let Ok(identity)=state.auth.index(&project.owner) else {return false;};
         authorize(state,identity,project).is_ok()
     }
+    pub(crate) fn channel_project(&self,state:&State,token:&str)->Result<(usize,Project),Error> {
+        let id=self.channels.token_project(token).ok_or_else(Error::unauthenticated)?;
+        let project=self.store.all()?.into_iter().find(|project|project.id==id).ok_or_else(Error::unauthenticated)?;
+        let identity=state.auth.index(&project.owner).map_err(|_|Error::unauthenticated())?;
+        authorize(state,identity,&project)?;
+        Ok((identity,project))
+    }
     pub fn restore_metadata(&self, state: &State) -> Result<(), Error> {
         for project in self.store.all()? {
             let Some(identity) = self.owners.iter().position(|owner| owner == &project.owner) else {continue};

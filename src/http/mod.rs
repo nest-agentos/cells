@@ -7,6 +7,7 @@
 
 pub mod access;
 pub(crate) mod agent_mcp;
+pub(crate) mod agent_skills;
 mod events;
 mod cors;
 pub mod handlers;

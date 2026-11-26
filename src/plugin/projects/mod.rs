@@ -28,7 +28,7 @@ mod directories;
 
 pub use plugin::Projects as Plugin;
 
-mod access;
+pub(crate) mod access;
 
 pub mod execution;
 
