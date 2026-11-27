@@ -139,9 +139,7 @@ pub async fn call(
             let project=service.get(identity,text(&args,"projectId")?)?;
             Ok(json!({"project":super::descriptor::binding(&project)}))
         }
-        "project_read" => Ok(
-            json!({"project":super::descriptor::project(state,identity,&service.get(identity,text(&args,"projectId")?)?)?}),
-        ),
+        "project_read" => read_project(state, identity, service, &args).await,
         "project_register" => {
             // Catalog and metadata scope transactions own registration, not native execution.
             let input = serde_json::from_value(args).map_err(|_| Error::invalid())?;
@@ -176,6 +174,21 @@ pub(super) fn valid_channel_endpoint(value: &str) -> bool {
         && endpoint.username().is_empty() && endpoint.password().is_none()
         && endpoint.query().is_none() && endpoint.fragment().is_none())
 }
+async fn read_project(state: &State, identity: usize, service: &ProjectService, args: &Value) -> Result<Value, Error> {
+    let project = service.get(identity, text(args, "projectId")?)?;
+    let descriptor = super::descriptor::project(state, identity, &project)?;
+    let mut result = json!({"project":descriptor});
+    if args["includeHarness"] == true {
+        result["node"] = crate::http::handlers::capabilities::node_descriptor(state, identity)?;
+        if descriptor["capabilities"]["sessionRead"] == true && state.plugins.enabled("harness") {
+            if let Some(harnesses) = state.services.get::<crate::harness::Harnesses>() {
+                result["harness"] = harnesses.authorized_call(state, identity, "harness_profiles", json!({})).await?;
+            }
+        }
+    }
+    Ok(result)
+}
+
 fn control(state:&State,identity:usize,service:&ProjectService,id:&str)->Result<(tokio::sync::OwnedRwLockReadGuard<()>,crate::core::gate::ExclusivePermit),Error>{
     let node=state.files.shared()?;
     service.get(identity,id)?;

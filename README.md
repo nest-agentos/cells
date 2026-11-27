@@ -337,6 +337,8 @@ CELLS_HARNESS_TEST=1 pnpm --filter @nestos/cells-driver test tests/network.test.
 
 MCP 提供 project_roots/list/read/register/configure/exec；harness 工具增加 projectId/revision/readOnly 上下文。新 harness profile 设置 projects=true，在外层 bubblewrap 内运行；命令应指向可独立运行的 native binary。projects.network 默认为 false；联网需显式开启。目标挂载目录先创建，再提交策略。无法启用沙箱时拒绝执行。
 
+HTTP `POST /v1/api/projects/read` 接受可选的 `includeHarness: true`。响应附带当前身份的 `node` 能力描述；项目获准读取会话且启用了 Harness 时，还附带当前身份的 `harness` 目录。客户端遇到未返回这些字段的旧节点时可分别读取能力和目录。
+
 当前 FileGate 的写入保护仍是安装级，turn 执行期间文件修改可能返回 EBUSY，只读文件访问不参与原生 turn 互斥。VMM 和项目级并发尚未实现，已留共同 ProjectLauncher 端口。详细授权、兼容行为与验证范围见 [项目模型](../../doc/design/cells-project-model.md)。
 
 同时启用 `[projects]` 与 `[sync]` 后，目录绑定支持数据集落地、目录回传和双向同步。

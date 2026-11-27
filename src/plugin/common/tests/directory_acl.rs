@@ -295,6 +295,19 @@ async fn harness_profiles_events_and_receipts_are_not_shared_with_directory_read
         profile("bob-model", "bob", "bob-home"),
     ];
     let state = State::from_config(&c).unwrap();
+    let alice = state.auth.index("alice").unwrap();
+    let project = projects::call(&state, alice, "project_register",
+        json!({"name":"Alice","alias":"docs","path":"","access":"ro"})).await.unwrap();
+    let query = json!({"projectId":project["project"]["id"],"includeHarness":true});
+    let opening = projects::call(&state, alice, "project_read", query.clone()).await.unwrap();
+    assert_eq!(opening["node"]["authorization"], opening["project"]["authorization"]);
+    assert_eq!(opening["node"]["api"]["version"], 1);
+    assert_eq!(opening["harness"]["profiles"].as_array().unwrap().len(), 1);
+    assert_eq!(opening["harness"]["profiles"][0]["id"], "alice-model");
+    for id in ["bob", "anonymous"] {
+        let who = state.auth.index(id).unwrap();
+        assert!(projects::call(&state, who, "project_read", query.clone()).await.is_err());
+    }
     for id in ["alice", "bob", "anonymous"] {
         let who = state.auth.index(id).unwrap();
         let result = state
