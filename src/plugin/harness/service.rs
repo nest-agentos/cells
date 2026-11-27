@@ -154,7 +154,9 @@ impl Harnesses {
             .map(|config| {
                 let mut descriptor = self.profiles[&config.id].driver.descriptor();
                 descriptor["contextId"] = json!(self.profiles[&config.id].context_id);
-                descriptor["capabilities"]["commandOutputs"] = json!(true);
+                if descriptor["capabilities"]["slashCommands"] == true {
+                    descriptor["capabilities"]["commandOutputs"] = json!(true);
+                }
                 descriptor["capabilities"]["sessionDigest"] =
                     json!(descriptor["capabilities"]["history"] == true);
                 if !config.aliases.is_empty() {

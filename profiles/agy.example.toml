@@ -1,0 +1,11 @@
+# Append to the Cells configuration and bind it to an existing principal.
+# Keep this directory private. agy uses it as HOME for credentials and conversation state.
+[[harnesses]]
+id = "agy"
+kind = "agy"
+principal_id = "owner"
+command = "/usr/local/bin/agy"
+home = "/home/agent/.cells-agy"
+projects = true
+
+# Requires execution=true, project network access and an execute grant for the principal.

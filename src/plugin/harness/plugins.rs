@@ -30,6 +30,7 @@ impl Default for HarnessPlugins {
             .entries
             .insert("claude".into(), Arc::new(ClaudePlugin));
         plugins.entries.insert("dsh".into(), Arc::new(DshPlugin));
+        plugins.entries.insert("agy".into(), Arc::new(AgyPlugin));
         plugins
     }
 }
@@ -74,6 +75,27 @@ impl HarnessPlugins {
 }
 
 struct DshPlugin;
+
+struct AgyPlugin;
+impl HarnessPlugin for AgyPlugin {
+    fn kind(&self) -> &'static str {
+        "agy"
+    }
+    fn validate(&self, profile: &ProfileConfig) -> Result<(), String> {
+        if profile.command == "codex" {
+            return Err("Antigravity profiles require an explicit agy CLI command".into());
+        }
+        Ok(())
+    }
+    fn create(
+        &self,
+        profile: ProfileConfig,
+        runtime: Option<Arc<ProjectRuntime>>,
+    ) -> Result<Box<dyn HarnessDriver>, String> {
+        Ok(Box::new(super::agy::Agy::new(profile, runtime)))
+    }
+}
+
 impl HarnessPlugin for DshPlugin {
     fn kind(&self) -> &'static str {
         "dsh"

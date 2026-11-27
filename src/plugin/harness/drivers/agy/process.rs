@@ -1,0 +1,491 @@
+//! One supervised native invocation per turn, with bounded output and explicit conversation IDs.
+use super::*;
+use std::{os::unix::process::CommandExt, process::Stdio, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{Child, Command},
+    sync::{OwnedSemaphorePermit, Semaphore},
+};
+
+const MAX_TEXT: usize = 64 * 1024;
+const MAX_FRAME: u64 = 2 * 1024 * 1024;
+
+pub(super) fn slot() -> Result<OwnedSemaphorePermit, Error> {
+    static SLOTS: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
+    SLOTS
+        .get_or_init(|| Arc::new(Semaphore::new(4)))
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Error::too_many("AGY_TURN_LIMIT"))
+}
+
+pub(super) fn prompt(args: &Value) -> Result<String, Error> {
+    let prompt = string(args, "prompt")?;
+    if prompt.trim().is_empty() || prompt.len() > MAX_TEXT || prompt.contains('\0') {
+        return Err(Error::invalid());
+    }
+    if !args["attachments"].is_null()
+        && args["attachments"]
+            .as_array()
+            .is_none_or(|files| !files.is_empty())
+    {
+        return Err(Error::unsupported());
+    }
+    Ok(prompt.into())
+}
+
+fn arguments(conversation: Option<&str>, args: &Value) -> Result<Vec<String>, Error> {
+    let mut flags = [
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--settings",
+        r#"{"agentMode":"","allowNonWorkspaceAccess":false}"#,
+        "--disable-slash-commands",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    if let Some(id) = conversation {
+        flags.extend(["--conversation".into(), id.into()]);
+    }
+    for (field, flag) in [("modelId", "--model"), ("reasoningEffort", "--effort")] {
+        if let Some(value) = args["selection"]
+            .get(field)
+            .filter(|value| !value.is_null())
+        {
+            let value = value
+                .as_str()
+                .filter(|value| {
+                    !value.starts_with('-') && crate::core::ids::is_identifier_within(value, 128)
+                })
+                .ok_or_else(Error::invalid)?;
+            flags.extend([flag.into(), value.into()]);
+        }
+    }
+    Ok(flags)
+}
+
+pub(super) fn launch(
+    config: &ProfileConfig,
+    runtime: Option<&ProjectRuntime>,
+    cwd: &str,
+    conversation: Option<&str>,
+    args: &Value,
+) -> Result<Child, Error> {
+    let flags = arguments(conversation, args)?;
+    let mut prepared = runtime
+        .map(|runtime| runtime.prepare_at(config, flags.clone(), cwd))
+        .transpose()?;
+    let mut command = if let Some(prepared) = &mut prepared {
+        std::mem::replace(&mut prepared.command, Command::new("/bin/false"))
+    } else {
+        let mut command = Command::new(&config.command);
+        command.args(flags).current_dir(cwd);
+        command
+    };
+    environment(
+        &mut command,
+        config,
+        runtime.is_some_and(ProjectRuntime::isolated),
+    );
+    if let Some(runtime) = runtime {
+        runtime.finish_environment(&mut command)?;
+    }
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                Error::not_found("AGY_COMMAND_NOT_FOUND")
+            } else {
+                failure("AGY_SPAWN_FAILED")
+            }
+        })
+}
+
+fn environment(command: &mut Command, config: &ProfileConfig, isolated: bool) {
+    use std::os::unix::fs::FileTypeExt;
+    command
+        .env_clear()
+        .env("HOME", &config.home)
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+    command.as_std_mut().process_group(0);
+    for key in ["PATH", "LANG", "USER", "GEMINI_API_KEY"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    crate::harness::environment::inherit(command);
+    let socket = config.home.join(".dbus/socket");
+    if std::fs::symlink_metadata(&socket).is_ok_and(|entry| entry.file_type().is_socket()) {
+        let address = if isolated {
+            "/harness/.dbus/socket".into()
+        } else {
+            socket
+        };
+        command.env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={}", address.display()),
+        );
+    }
+}
+
+pub(super) struct Work {
+    pub id: String,
+    pub turn: String,
+    pub prompt: String,
+    pub conversation: Option<String>,
+    pub cancel: CancellationToken,
+    pub child: Child,
+    pub runtime: Option<Arc<ProjectRuntime>>,
+    pub sessions: Sessions,
+    pub events: Arc<Mutex<Events>>,
+    pub accepted: Option<tokio::sync::oneshot::Sender<Result<(), Error>>>,
+    pub _permit: OwnedSemaphorePermit,
+}
+
+#[derive(Default)]
+struct Output {
+    conversation: Option<String>,
+    response: String,
+}
+
+impl Work {
+    pub async fn run(mut self) {
+        let started = std::time::Instant::now();
+        let mut output = Output {
+            conversation: self.conversation.clone(),
+            ..Default::default()
+        };
+        let cancel = self.cancel.clone();
+        let result = tokio::select! {
+            _ = cancel.cancelled() => Err(Error::cancelled()),
+            result = tokio::time::timeout(Duration::from_secs(300), self.exchange(&mut output)) =>
+                result.unwrap_or_else(|_| Err(Error::timed_out())),
+        };
+        let exit = self.cleanup(result.is_ok()).await;
+        let result = exit.and_then(|status| {
+            result.and_then(|()| {
+                status
+                    .success()
+                    .then_some(())
+                    .ok_or_else(|| failure("AGY_EXIT_FAILED"))
+            })
+        });
+        self.finish(output, &result);
+        self.admit(result.map_err(admission_error));
+        crate::core::events::emit(
+            if result.is_ok() {
+                crate::core::events::Level::Info
+            } else {
+                crate::core::events::Level::Warn
+            },
+            "harness.agy.turn",
+            json!({"operation":"harness_turn","operationId":self.turn,
+                "stage":"complete","result":if result.is_ok() {"success"} else {"failure"},
+                "code":result.err().map(|error| error.code),"elapsedMs":started.elapsed().as_millis()}),
+        );
+    }
+
+    async fn exchange(&mut self, output: &mut Output) -> Result<(), Error> {
+        let mut input = self.child.stdin.take().ok_or_else(Error::internal)?;
+        let stdout = self.child.stdout.take().ok_or_else(Error::internal)?;
+        let stderr = self.child.stderr.take().ok_or_else(Error::internal)?;
+        let message = json!({"event":"user","message":{"content":self.prompt}});
+        let mut bytes = serde_json::to_vec(&message).map_err(|_| Error::internal())?;
+        bytes.push(b'\n');
+        let run = async {
+            input
+                .write_all(&bytes)
+                .await
+                .map_err(|_| failure("AGY_STDIN_FAILED"))?;
+            let result = self.frames(BufReader::new(stdout), output).await;
+            drop(input);
+            result
+        };
+        let (result, diagnostic) = tokio::join!(run, diagnostics(stderr));
+        if diagnostic == Some("AGY_AUTH_REQUIRED") {
+            return Err(failure("AGY_AUTH_REQUIRED"));
+        }
+        if result.is_ok() && diagnostic == Some("AGY_PERMISSION_DENIED") {
+            return Err(Error::forbidden("AGY_PERMISSION_DENIED"));
+        }
+        result
+    }
+
+    async fn frames<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
+        &mut self,
+        mut stdout: R,
+        output: &mut Output,
+    ) -> Result<(), Error> {
+        let mut line = Vec::new();
+        let mut initialized = false;
+        loop {
+            line.clear();
+            let size = (&mut stdout)
+                .take(MAX_FRAME + 1)
+                .read_until(b'\n', &mut line)
+                .await
+                .map_err(|_| failure("AGY_STDOUT_FAILED"))?;
+            if size == 0 {
+                return Err(failure("AGY_RESULT_MISSING"));
+            }
+            if size as u64 > MAX_FRAME {
+                return Err(Error::too_large("AGY_FRAME_LIMIT"));
+            }
+            let frame: Value =
+                serde_json::from_slice(&line).map_err(|_| failure("AGY_PROTOCOL_INVALID"))?;
+            if self.frame(&frame, output, &mut initialized)? {
+                return Ok(());
+            }
+        }
+    }
+
+    fn frame(
+        &mut self,
+        frame: &Value,
+        output: &mut Output,
+        initialized: &mut bool,
+    ) -> Result<bool, Error> {
+        match frame["event"].as_str() {
+            Some("init") if !*initialized => {
+                let id = conversation_id(&frame["conversation_id"])?;
+                if output
+                    .conversation
+                    .as_ref()
+                    .is_some_and(|prior| prior != id)
+                {
+                    return Err(failure("AGY_CONVERSATION_MISMATCH"));
+                }
+                output.conversation = Some(id.into());
+                *initialized = true;
+            }
+            Some("step_update") if *initialized => self.step(&frame["step_update"], output)?,
+            Some("result") => return terminal(&frame["result"], output, *initialized),
+            Some("init" | "step_update") | None => return Err(failure("AGY_PROTOCOL_INVALID")),
+            _ => (),
+        }
+        Ok(false)
+    }
+
+    fn step(&mut self, step: &Value, output: &mut Output) -> Result<(), Error> {
+        if step["conversation_id"].as_str() != output.conversation.as_deref() {
+            return Err(failure("AGY_CONVERSATION_MISMATCH"));
+        }
+        if step["step_type"] == "user_input" && step["state"] == "DONE" {
+            self.admit(Ok(()));
+        }
+        if step["step_type"] != "agent_response" {
+            return Ok(());
+        }
+        if let Some(delta) = step["text_delta"].as_str() {
+            append(&mut output.response, delta)?;
+            self.emit("item/agentMessage/delta",
+                json!({"threadId":self.id,"turnId":self.turn,"itemId":self.item_id(),"delta":delta}));
+        }
+        Ok(())
+    }
+
+    async fn cleanup(&mut self, graceful: bool) -> Result<std::process::ExitStatus, Error> {
+        if graceful {
+            if let Ok(Ok(status)) =
+                tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await
+            {
+                return Ok(status);
+            }
+        }
+        if let Some(pid) = self
+            .child
+            .id()
+            .and_then(|id| rustix::process::Pid::from_raw(id as i32))
+        {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+        let _ = self.child.start_kill();
+        tokio::time::timeout(Duration::from_secs(5), self.child.wait())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(|| Error::unknown("AGY_CLEANUP_UNKNOWN"))
+    }
+
+    fn finish(&self, output: Output, result: &Result<(), Error>) {
+        if result
+            .as_ref()
+            .is_err_and(|error| error.code == "AGY_CLEANUP_UNKNOWN")
+        {
+            self.disconnect_unconfirmed();
+            return;
+        }
+        let status = match result {
+            Ok(()) => "completed",
+            Err(error) if error.code == "ECANCELLED" => "interrupted",
+            Err(_) => "failed",
+        };
+        let mut sessions = self.sessions.lock().unwrap();
+        let session = sessions.get_mut(&self.id).unwrap();
+        session.conversation = output.conversation;
+        session.summary["status"] = json!("idle");
+        session.summary["activeTurnId"] = Value::Null;
+        session.summary["lastTurnId"] = json!(self.turn);
+        session.summary["lastTurnResult"] = json!(if status == "interrupted" {
+            "cancelled"
+        } else {
+            status
+        });
+        session.summary["updatedAt"] = json!(now());
+        session.cancel = None;
+        let items = self.items(output.response);
+        session
+            .turns
+            .push_back(json!({"id":self.turn,"items":items}));
+        if session.turns.len() > 12 {
+            session.turns.pop_front();
+        }
+        self.complete(items, status, result.as_ref().err().map(|error| error.code));
+    }
+
+    fn disconnect_unconfirmed(&self) {
+        if let Some(runtime) = &self.runtime {
+            runtime.stopped_thread(&self.id, false);
+        }
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(session) = sessions.get_mut(&self.id) {
+            session.summary["status"] = json!("disconnected");
+            session.summary["owned"] = json!(false);
+            session.summary["interruptible"] = json!(false);
+        }
+        self.emit(
+            "harness/disconnected",
+            json!({"threadId":self.id,"code":"AGY_CLEANUP_UNKNOWN"}),
+        );
+    }
+
+    fn items(&self, response: String) -> Vec<Value> {
+        let mut items = vec![
+            json!({"id":format!("{}-user",self.turn),"type":"userMessage",
+            "content":[{"type":"text","text":self.prompt}],"turnId":self.turn,"status":"completed"}),
+        ];
+        if !response.is_empty() {
+            items.push(
+                json!({"id":self.item_id(),"type":"agentMessage","text":response,
+                "turnId":self.turn,"status":"completed"}),
+            );
+        }
+        items
+    }
+
+    fn complete(&self, items: Vec<Value>, status: &str, code: Option<&str>) {
+        for item in items {
+            self.emit(
+                "item/completed",
+                json!({"threadId":self.id,"turnId":self.turn,"item":item}),
+            );
+        }
+        self.emit("turn/completed", json!({"threadId":self.id,
+            "turn":{"id":self.turn,"status":status,"error":code.map(|code|json!({"message":code,"code":code}))}}));
+    }
+
+    fn item_id(&self) -> String {
+        format!("{}-assistant", self.turn)
+    }
+
+    fn emit(&self, method: &str, params: Value) {
+        let _ = self
+            .events
+            .lock()
+            .unwrap()
+            .push(json!({"method":method,"params":params}));
+    }
+
+    fn admit(&mut self, result: Result<(), Error>) {
+        if let Some(accepted) = self.accepted.take() {
+            let _ = accepted.send(result);
+        }
+    }
+}
+
+fn admission_error(error: Error) -> Error {
+    match error.code {
+        "AGY_AUTH_REQUIRED" | "ECANCELLED" => error,
+        _ => Error::unknown("AGY_ADMISSION_UNKNOWN"),
+    }
+}
+
+fn terminal(result: &Value, output: &mut Output, initialized: bool) -> Result<bool, Error> {
+    if result["status"] == "ERROR" {
+        return Err(failure(
+            classify(result["error"].as_str().unwrap_or("")).unwrap_or("AGY_NATIVE_FAILED"),
+        ));
+    }
+    if !initialized || result["status"] != "SUCCESS" {
+        return Err(failure("AGY_PROTOCOL_INVALID"));
+    }
+    if let Some(id) = result["conversation_id"].as_str() {
+        if output.conversation.as_deref() != Some(id) {
+            return Err(failure("AGY_CONVERSATION_MISMATCH"));
+        }
+    }
+    let response = string(result, "response")?;
+    output.response.clear();
+    append(&mut output.response, response)?;
+    Ok(true)
+}
+
+fn conversation_id(value: &Value) -> Result<&str, Error> {
+    value
+        .as_str()
+        .filter(|value| {
+            value.len() == 36
+                && value.bytes().enumerate().all(|(index, byte)| {
+                    if [8, 13, 18, 23].contains(&index) {
+                        byte == b'-'
+                    } else {
+                        byte.is_ascii_hexdigit()
+                    }
+                })
+        })
+        .ok_or_else(|| failure("AGY_PROTOCOL_INVALID"))
+}
+
+fn append(target: &mut String, text: &str) -> Result<(), Error> {
+    if target.len() + text.len() > MAX_TEXT {
+        return Err(Error::too_large("AGY_RESPONSE_LIMIT"));
+    }
+    target.push_str(text);
+    Ok(())
+}
+
+async fn diagnostics(mut reader: impl AsyncReadExt + Unpin) -> Option<&'static str> {
+    let mut chunk = [0; 4096];
+    let mut result = None;
+    while let Ok(size) = reader.read(&mut chunk).await {
+        if size == 0 {
+            break;
+        }
+        result = classify(&String::from_utf8_lossy(&chunk[..size])).or(result);
+    }
+    result
+}
+
+fn classify(text: &str) -> Option<&'static str> {
+    let text = text.to_ascii_lowercase();
+    if text.contains("authentication required")
+        || text.contains("authentication failed or timed out")
+        || text.contains("gemini_api_key is not set")
+    {
+        Some("AGY_AUTH_REQUIRED")
+    } else if text.contains("permission denied") || text.contains("requires approval") {
+        Some("AGY_PERMISSION_DENIED")
+    } else {
+        None
+    }
+}
+
+fn failure(code: &'static str) -> Error {
+    Error::new(axum::http::StatusCode::BAD_GATEWAY, code)
+}

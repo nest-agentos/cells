@@ -261,7 +261,7 @@ DSH 0.2.0-rc.2 的 `command/run.source` 只有 `kind=user`，原生 `commandId` 
 
 ### 原生命令的大输出
 
-`harness_profiles` 的 `capabilities.commandOutputs=true` 由公共服务声明，不要求每个原生驱动实现产物读取。客户端在每次 `harness_command` 或 `harness_operation` 请求显式传 `outputMode="reference"` 才启用引用投影：命令输出超过 64 KiB UTF-8 时，公开回执返回不超过该上限、按字符边界截取的 `result.output` 预览，并附 `result.outputRef={version:1,epoch,requestId,bytes,sha256,mimeType:"text/plain"}`。失败标志、commandId 和实际终态保持原值，小输出沿用原格式。
+对于声明 `slashCommands` 的驱动，公共服务通过 `harness_profiles` 发布 `capabilities.commandOutputs=true` 并提供产物读取。客户端在每次 `harness_command` 或 `harness_operation` 请求显式传 `outputMode="reference"` 才启用引用投影。命令输出超过 64 KiB UTF-8 时，公开回执返回不超过该上限、按字符边界截取的 `result.output` 预览，并附 `result.outputRef={version:1,epoch,requestId,bytes,sha256,mimeType:"text/plain"}`。失败标志、commandId 和实际终态保持原值，小输出沿用原格式。
 
 省略 outputMode 保持完整原输出，兼容不识别 outputRef 的旧客户端；其他 outputMode 值明确拒绝。该字段仅影响对外展示，不发送给原生执行，也不计入 harness_command 的执行 fingerprint。同一 requestId 可在完整与引用模式之间核对或重试，不重放命令；其他修改操作的参数与摘要规则不变。两种模式都移除内部摘要元数据，旧客户端不会看到私有 `_commandOutput`。
 
@@ -380,6 +380,14 @@ Codex 提供 `harness_rename`、`harness_archive`、`harness_unarchive`、`harne
 
 `harness_turn.attachments` 接受最多 5 个内联 text/image：UTF-8 文本每个 64 KiB，PNG/JPEG/WebP 图片解码每个 256 KiB，编码内容总计 512 KiB。拒绝非法名称、二进制文本、宿主路径、远程 URL、其他图片格式和超限内容，在启动 turn 前完成验证。MCP JSON body 上限为 2 MiB，以容纳合法附件的 JSON 转义；其他 JSON 路由仍为 512 KiB。
 
+
+### Google Antigravity
+
+使用 [profiles/agy.example.toml](profiles/agy.example.toml) 添加 `kind = "agy"`。为运行 Cells 的系统用户创建 profile 指定的私有目录，权限为 `0700`。Cells 通过 `POST /v1/api/harness/profiles` 发布当前主体获准使用的 Harness，客户端按能力呈现入口。
+
+个人 Google AI 订阅通过 Google OAuth 登录。使用 Firecracker guest 镜像时，通过 `vmm.sh agy-login <VM_ID>` 在同一 profile 中完成登录，专用密钥环和账户状态随根盘升级迁移。Gemini API Key 模式可按 Google 文档在 profile 的 `.gemini/antigravity-cli/settings.json` 设置 `"modelProvider": "gemini"`，并向 Cells 服务提供 `GEMINI_API_KEY`。[Google Antigravity CLI 认证](https://antigravity.google/docs/install/)
+
+Cells 通过 [headless NDJSON](https://antigravity.google/docs/cli/headless/) 创建会话、流式处理文本、续接同一原生对话和中断当前轮次，项目执行仍使用当前项目的目录、挂载及网络策略。该适配器的会话索引和最近 12 轮记录目前属于 Cells 进程生命周期。CLI 按自身规则处理工具权限，网页审批、附件和原生模型列表暂未接入。
 
 ### Claude Code
 

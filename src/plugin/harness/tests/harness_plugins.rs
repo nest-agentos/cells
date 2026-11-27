@@ -52,7 +52,8 @@ impl HarnessPlugin for FixturePlugin {
 }
 impl HarnessDriver for FixtureDriver {
     fn descriptor(&self) -> Value {
-        json!({"id":self.profile.id,"kind":"fixture","projectRuntime":self.profile.projects})
+        json!({"id":self.profile.id,"kind":"fixture","projectRuntime":self.profile.projects,
+            "capabilities":{"slashCommands":true}})
     }
     fn read<'a>(&'a self, name: &'a str, _args: Value) -> BoxFuture<'a, Result<Value, Error>> {
         Box::pin(async move {
