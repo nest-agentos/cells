@@ -1,13 +1,22 @@
 use super::*;
+use rusqlite::{params, Connection};
 use std::{os::unix::fs::PermissionsExt, path::Path, time::Duration};
+
+const NATIVE_ID: &str = "12345678-1234-4234-8234-123456789abc";
+const FOREIGN_ID: &str = "12345678-1234-4234-8234-123456789abd";
 
 const PEER: &str = r#"#!/bin/sh
 set -eu
+if [ "${1:-}" = models ]; then
+    printf 'Fetching available models...\nfixture-3.8-high\tFixture (High)\nfixture-3.8-low\tFixture (Low)\nfixed\tFixed\n'
+    exit 0
+fi
 conversation=12345678-1234-4234-8234-123456789abc
 IFS= read -r frame
 case "$frame" in
     *"unauthenticated"*) echo 'authentication required' >&2; exit 1 ;;
     *"second"*) case " $* " in *" --conversation $conversation "*) ;; *) exit 2 ;; esac ;;
+    *"selection"*) case " $* " in *" --model fixture-3.8 --effort high "*) ;; *) exit 2 ;; esac ;;
 esac
 printf '{"event":"init","conversation_id":"%s"}\n' "$conversation"
 printf '{"event":"step_update","step_update":{"conversation_id":"%s","step_type":"user_input","state":"DONE"}}\n' "$conversation"
@@ -33,14 +42,38 @@ fn driver(root: &Path) -> Box<dyn HarnessDriver> {
         .unwrap()
 }
 
+fn native_index(profile: &ProfileConfig) -> Connection {
+    let path = profile.agy_data();
+    std::fs::create_dir_all(&path).unwrap();
+    let db = Connection::open(path.join("conversation_summaries.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY,
+        title TEXT, last_modified_time TEXT, workspace_uris TEXT, not_fully_idle INTEGER,
+        nesting_depth INTEGER, killed INTEGER)",
+    )
+    .unwrap();
+    db
+}
+
+fn native_row(db: &Connection, id: &str, cwd: &Path, busy: bool) {
+    let workspace = json!([format!("file://{}", cwd.display()).replace(' ', "%20")]);
+    db.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, 'Existing agy session',
+        '2026-11-27 12:15:00.123456789+00:00', ?2, ?3, 0, 0)",
+        params![id, workspace.to_string(), busy],
+    )
+    .unwrap();
+}
+
 #[test]
 fn agy_profile_discovers_without_claiming_slash_command_outputs() {
     let home = tempfile::tempdir().unwrap();
-    let service = crate::harness::Harnesses::new(vec![profile(home.path())], "fixture".into())
-        .unwrap();
+    let service =
+        crate::harness::Harnesses::new(vec![profile(home.path())], "fixture".into()).unwrap();
     let descriptor = &service.profiles()["profiles"][0];
     assert_eq!(descriptor["kind"], "agy");
     assert_eq!(descriptor["capabilities"]["create"], true);
+    assert_eq!(descriptor["capabilities"]["models"], true);
     assert!(descriptor["capabilities"]["commandOutputs"].is_null());
 }
 
@@ -120,4 +153,135 @@ async fn agy_missing_auth_is_not_native_acceptance() {
         _ => panic!("expected a classified native authentication failure"),
     }
     driver.drain().await;
+}
+
+#[tokio::test]
+async fn agy_lists_authorized_native_sessions_without_loading_and_resumes_the_same_id() {
+    let home = tempfile::tempdir().unwrap();
+    let foreign = tempfile::tempdir().unwrap();
+    let nested = home.path().join("working path");
+    std::fs::create_dir(&nested).unwrap();
+    let config = profile(home.path());
+    let db = native_index(&config);
+    native_row(&db, NATIVE_ID, &nested, true);
+    native_row(&db, FOREIGN_ID, foreign.path(), false);
+    let agy = Agy::new(config, None);
+    let page = agy
+        .read("harness_sessions", json!({"limit":1}))
+        .await
+        .unwrap();
+    assert_eq!(page["sessions"].as_array().unwrap().len(), 1);
+    assert!(page["nextCursor"].is_null());
+    let args = json!({"sessionId":NATIVE_ID,"requestId":"second","prompt":"second"});
+    assert_eq!(page["sessions"][0]["cwd"], nested.to_str().unwrap());
+    assert_eq!(page["sessions"][0]["loaded"], false);
+    assert_eq!(
+        agy.execute("harness_turn", &args).await.unwrap_err(),
+        Error::busy()
+    );
+    assert_eq!(
+        agy.read("harness_session_info", json!({"sessionId":FOREIGN_ID}))
+            .await
+            .unwrap_err()
+            .code,
+        "ENOENT"
+    );
+    db.execute("UPDATE conversation_summaries SET not_fully_idle = 0", [])
+        .unwrap();
+    assert!(agy
+        .read("harness_session_read", args.clone())
+        .await
+        .unwrap()["turns"]
+        .is_null());
+    assert!(agy.sessions.lock().unwrap().is_empty());
+    agy.execute("harness_turn", &args).await.unwrap();
+    assert_eq!(
+        settled(&agy, &json!(NATIVE_ID), "second").await["session"]["lastTurnResult"],
+        "completed"
+    );
+    agy.drain().await;
+}
+
+#[tokio::test]
+async fn agy_model_selection_is_checked_before_launch_and_binding_survives_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let config = profile(home.path());
+    let db = native_index(&config);
+    let agy = Agy::new(config.clone(), None);
+    let catalog = agy.read("harness_models", json!({})).await.unwrap();
+    assert_eq!(
+        catalog["models"][0]["reasoningEfforts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(catalog["models"][1]["reasoningEfforts"][1]["id"], "high");
+    let created = agy
+        .execute(
+            "harness_create",
+            &json!({"workspaceId":"project","requestId":"create"}),
+        )
+        .await
+        .unwrap();
+    let id = &created["session"]["id"];
+    let mut args = json!({"sessionId":id,"requestId":"select","prompt":"selection",
+        "selection":{"modelId":"fixed","reasoningEffort":"high"}});
+    assert_eq!(
+        agy.execute("harness_turn", &args).await.unwrap_err().code,
+        "ECAPABILITY"
+    );
+    args["selection"]["modelId"] = json!("fixture-3.8");
+    let turn = agy.execute("harness_turn", &args).await.unwrap();
+    assert_eq!(turn["turnId"], "select");
+    assert_eq!(
+        settled(&agy, id, "select").await["session"]["lastTurnResult"],
+        "completed"
+    );
+    assert_eq!(
+        agy.read("harness_models", json!({"sessionId":id}))
+            .await
+            .unwrap()["current"],
+        args["selection"]
+    );
+    native_row(&db, NATIVE_ID, home.path(), false);
+    agy.drain().await;
+    let restarted = Agy::new(config, None);
+    let listed = restarted.read("harness_sessions", json!({})).await.unwrap();
+    assert_eq!(listed["sessions"][0]["id"], *id);
+    assert_eq!(
+        restarted
+            .read("harness_session_info", json!({"sessionId":id}))
+            .await
+            .unwrap()["session"]["id"],
+        *id
+    );
+}
+
+#[tokio::test]
+#[ignore = "Uses an explicitly supplied real agy account; reads metadata only"]
+async fn agy_real_profile_metadata() {
+    let home = std::env::var("CELLS_AGY_SMOKE_HOME").unwrap();
+    let workspace = std::env::var("CELLS_AGY_SMOKE_WORKSPACE").unwrap();
+    let command = std::env::var("CELLS_AGY_SMOKE_COMMAND").unwrap();
+    let config: ProfileConfig = toml::from_str(&format!("id='agy'\nkind='agy'\ncommand={command:?}\nhome={home:?}\n[[workspaces]]\nid='p'\npath={workspace:?}")).unwrap();
+    let agy = Agy::new(config, None);
+    for operation in ["harness_sessions", "harness_models", "harness_models"] {
+        let started = std::time::Instant::now();
+        let data = agy.read(operation, json!({"limit":50})).await.unwrap();
+        let count = data[if operation == "harness_models" {
+            "models"
+        } else {
+            "sessions"
+        }]
+        .as_array()
+        .unwrap()
+        .len();
+        println!(
+            "{operation} count={count} elapsed_ms={}",
+            started.elapsed().as_millis()
+        );
+        assert!(count > 0);
+    }
+    agy.drain().await;
 }

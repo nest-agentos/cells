@@ -19,7 +19,17 @@ use std::{
 
 pub trait ProjectLauncher: Send + Sync {
     fn prepare_process(&self, plan: &Plan, lock: File, environment: Option<(&super::execution::ExecutionProfile, &super::execution::ProjectEnvironment)>) -> Result<Prepared, Error>;
-    fn prepare_harness(&self, plan: &Plan, lock: File, home: &Path, environment: Option<(&super::execution::ExecutionProfile, &super::execution::ProjectEnvironment)>) -> Result<Prepared, Error>;
+    fn prepare_harness(&self, plan: &Plan, lock: File, home: HarnessHome<'_>, environment: Option<(&super::execution::ExecutionProfile, &super::execution::ProjectEnvironment)>) -> Result<Prepared, Error>;
+}
+pub struct HarnessHome<'a> {
+    pub root: &'a Path,
+    pub data_subdirectory: Option<&'a str>,
+    pub socket: Option<(&'a Path, &'a str)>,
+}
+impl<'a> HarnessHome<'a> {
+    fn whole(root: &'a Path) -> Self {
+        Self { root, data_subdirectory: None, socket: None }
+    }
 }
 pub struct Bubblewrap {
     pub network: bool,
@@ -35,11 +45,14 @@ impl ProjectLauncher for Bubblewrap {
             .args(&plan.args);
         Ok(prepared)
     }
-    fn prepare_harness(&self, plan: &Plan, lock: File, home: &Path, environment: Option<(&super::execution::ExecutionProfile, &super::execution::ProjectEnvironment)>) -> Result<Prepared, Error> {
+    fn prepare_harness(&self, plan: &Plan, lock: File, home: HarnessHome<'_>, environment: Option<(&super::execution::ExecutionProfile, &super::execution::ProjectEnvironment)>) -> Result<Prepared, Error> {
         let mut prepared = sandbox::mount_plan(plan, lock)?;
-        mount_harness_home(&mut prepared, home)?;
+        let mounted = mount_harness_home(&mut prepared, &home)?;
         if let Some((profile, values)) = environment { super::execution::prepare(&mut prepared, Some(profile), values)?; }
         let command = &mut prepared.command;
+        if home.data_subdirectory.is_some() {
+            command.args(["--setenv", "HOME"]).arg(home.root);
+        }
         if self.network {
             network(command);
         }
@@ -47,7 +60,7 @@ impl ProjectLauncher for Bubblewrap {
         // Preserve sibling resources when the executable is already in the mounted native home.
         let invocation = if !executable.starts_with("/usr")
             && !executable.starts_with("/bin")
-            && !executable.starts_with(home)
+            && !executable.starts_with(&mounted)
         {
             command
                 .arg("--ro-bind")
@@ -65,23 +78,32 @@ impl ProjectLauncher for Bubblewrap {
         Ok(prepared)
     }
 }
-fn mount_harness_home(prepared: &mut Prepared, native_home: &Path) -> Result<(), Error> {
+
+fn mount_harness_home(prepared: &mut Prepared, layout: &HarnessHome<'_>) -> Result<PathBuf, Error> {
     use std::os::fd::AsRawFd;
-    let home = crate::fs::Export::open(native_home)?.try_clone_root()?;
+    let root = crate::fs::Export::open(layout.root)?;
+    let (native_home, home) = if let Some(relative) = layout.data_subdirectory {
+        (layout.root.join(relative), root.open_dir(relative)?)
+    } else {
+        (layout.root.to_owned(), root.try_clone_root()?)
+    };
     let compatibility_home = home.try_clone()?;
     let command = &mut prepared.command;
+    if let Some((source, target)) = layout.socket {
+        command.arg("--ro-bind").arg(source).arg(target);
+    }
     // Native indexes retain absolute rollout paths; expose only this harness home.
     command
         .arg("--bind-fd")
         .arg(home.as_raw_fd().to_string())
-        .arg(native_home);
+        .arg(&native_home);
     command.args([
         "--bind-fd",
         &compatibility_home.as_raw_fd().to_string(),
         "/harness",
     ]);
     prepared.directories.extend([home, compatibility_home]);
-    Ok(())
+    Ok(native_home)
 }
 
 fn network(command: &mut tokio::process::Command) {
@@ -223,18 +245,21 @@ impl ProjectRuntime {
         Ok(state)
     }
     pub fn prepare(&self, profile: &ProfileConfig, args: Vec<String>) -> Result<Prepared, Error> {
-        self.prepare_harness(profile, args, false, None)
+        self.prepare_harness(profile, args, false, None, HarnessHome::whole(&profile.home))
     }
     pub fn prepare_at(&self,profile:&ProfileConfig,args:Vec<String>,cwd:&str)->Result<Prepared,Error> {
+        self.prepare_at_with_home(profile, args, cwd, HarnessHome::whole(&profile.home))
+    }
+    pub(crate) fn prepare_at_with_home(&self, profile: &ProfileConfig, args: Vec<String>, cwd: &str, home: HarnessHome<'_>) -> Result<Prepared, Error> {
         let translated=self.resolve_cwd(cwd)?;
-        self.prepare_harness(profile,args,translated!=cwd,Some(cwd.to_owned()))
+        self.prepare_harness(profile,args,translated!=cwd,Some(cwd.to_owned()),home)
     }
     pub fn prepare_with_source_paths(
         &self,
         profile: &ProfileConfig,
         args: Vec<String>,
     ) -> Result<Prepared, Error> {
-        self.prepare_harness(profile, args, true, None)
+        self.prepare_harness(profile, args, true, None, HarnessHome::whole(&profile.home))
     }
     fn prepare_harness(
         &self,
@@ -242,6 +267,7 @@ impl ProjectRuntime {
         args: Vec<String>,
         source_paths: bool,
         cwd: Option<String>,
+        home: HarnessHome<'_>,
     ) -> Result<Prepared, Error> {
         let (state, mut plan) = self.harness_plan(profile, args)?;
         if source_paths && self.isolated() {
@@ -261,7 +287,7 @@ impl ProjectRuntime {
         let selected = super::execution::resolve(&service.execution_profiles, &self.project.owner, &self.project.execution)?;
         let fallback = super::execution::ExecutionProfile::default();
         let started = std::time::Instant::now();
-        let result = service.launcher.prepare_harness(&plan, lock, &profile.home,
+        let result = service.launcher.prepare_harness(&plan, lock, home,
             Some((selected.unwrap_or(&fallback), &self.project.execution)));
         crate::core::events::emit(if result.is_ok() {crate::core::events::Level::Info} else {crate::core::events::Level::Warn},
             "project.execution.prepare", serde_json::json!({"projectId":self.project.id,

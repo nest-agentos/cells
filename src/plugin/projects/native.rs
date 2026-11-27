@@ -1,7 +1,7 @@
 //! Explicit cooperative execution in the Cells host OS (including a dedicated VM).
 use super::{
     model::{Isolation, Project},
-    runtime::ProjectLauncher,
+    runtime::{HarnessHome, ProjectLauncher},
 };
 use crate::{
     app::State,
@@ -11,7 +11,7 @@ use crate::{
 use std::{
     fs::File,
     os::fd::AsRawFd,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::Stdio,
 };
 
@@ -62,7 +62,7 @@ impl ProjectLauncher for Native {
         &self,
         plan: &Plan,
         lock: File,
-        _home: &Path,
+        _home: HarnessHome<'_>,
         _environment: Option<(
             &super::execution::ExecutionProfile,
             &super::execution::ProjectEnvironment,

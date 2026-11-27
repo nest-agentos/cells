@@ -26,6 +26,14 @@ pub struct ProfileConfig {
     pub codex: Option<CodexConfig>,
 }
 
+pub(crate) const AGY_DATA_DIRECTORY: &str = ".gemini/antigravity-cli";
+
+impl ProfileConfig {
+    pub(crate) fn agy_data(&self) -> PathBuf {
+        self.home.join(AGY_DATA_DIRECTORY)
+    }
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CodexConfig {

@@ -1,6 +1,12 @@
 //! One supervised native invocation per turn, with bounded output and explicit conversation IDs.
 use super::*;
-use std::{os::unix::process::CommandExt, process::Stdio, time::Duration};
+use crate::{harness::config::AGY_DATA_DIRECTORY, projects::runtime::HarnessHome};
+use std::{
+    os::unix::{fs::FileTypeExt, process::CommandExt},
+    path::PathBuf,
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
@@ -9,6 +15,7 @@ use tokio::{
 
 const MAX_TEXT: usize = 64 * 1024;
 const MAX_FRAME: u64 = 2 * 1024 * 1024;
+const SANDBOX_KEYRING: &str = "/run/cells-agy-keyring";
 
 pub(super) fn slot() -> Result<OwnedSemaphorePermit, Error> {
     static SLOTS: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
@@ -34,7 +41,7 @@ pub(super) fn prompt(args: &Value) -> Result<String, Error> {
     Ok(prompt.into())
 }
 
-fn arguments(conversation: Option<&str>, args: &Value) -> Result<Vec<String>, Error> {
+fn arguments(conversation: Option<&str>, selection: Option<&Value>) -> Vec<String> {
     let mut flags = [
         "--input-format",
         "stream-json",
@@ -49,21 +56,14 @@ fn arguments(conversation: Option<&str>, args: &Value) -> Result<Vec<String>, Er
     if let Some(id) = conversation {
         flags.extend(["--conversation".into(), id.into()]);
     }
-    for (field, flag) in [("modelId", "--model"), ("reasoningEffort", "--effort")] {
-        if let Some(value) = args["selection"]
-            .get(field)
-            .filter(|value| !value.is_null())
-        {
-            let value = value
-                .as_str()
-                .filter(|value| {
-                    !value.starts_with('-') && crate::core::ids::is_identifier_within(value, 128)
-                })
-                .ok_or_else(Error::invalid)?;
-            flags.extend([flag.into(), value.into()]);
+    if let Some(selection) = selection {
+        for (field, flag) in [("modelId", "--model"), ("reasoningEffort", "--effort")] {
+            if let Some(value) = selection[field].as_str() {
+                flags.extend([flag.into(), value.into()]);
+            }
         }
     }
-    Ok(flags)
+    flags
 }
 
 pub(super) fn launch(
@@ -71,11 +71,17 @@ pub(super) fn launch(
     runtime: Option<&ProjectRuntime>,
     cwd: &str,
     conversation: Option<&str>,
-    args: &Value,
+    selection: Option<&Value>,
 ) -> Result<Child, Error> {
-    let flags = arguments(conversation, args)?;
+    let flags = arguments(conversation, selection);
+    let socket = keyring_socket(config);
+    let home = HarnessHome {
+        root: &config.home,
+        data_subdirectory: Some(AGY_DATA_DIRECTORY),
+        socket: socket.as_deref().map(|path| (path, SANDBOX_KEYRING)),
+    };
     let mut prepared = runtime
-        .map(|runtime| runtime.prepare_at(config, flags.clone(), cwd))
+        .map(|runtime| runtime.prepare_at_with_home(config, flags.clone(), cwd, home))
         .transpose()?;
     let mut command = if let Some(prepared) = &mut prepared {
         std::mem::replace(&mut prepared.command, Command::new("/bin/false"))
@@ -92,6 +98,7 @@ pub(super) fn launch(
     if let Some(runtime) = runtime {
         runtime.finish_environment(&mut command)?;
     }
+    command.env("HOME", &config.home);
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -107,8 +114,7 @@ pub(super) fn launch(
         })
 }
 
-fn environment(command: &mut Command, config: &ProfileConfig, isolated: bool) {
-    use std::os::unix::fs::FileTypeExt;
+pub(super) fn environment(command: &mut Command, config: &ProfileConfig, isolated: bool) {
     command
         .env_clear()
         .env("HOME", &config.home)
@@ -120,10 +126,9 @@ fn environment(command: &mut Command, config: &ProfileConfig, isolated: bool) {
         }
     }
     crate::harness::environment::inherit(command);
-    let socket = config.home.join(".dbus/socket");
-    if std::fs::symlink_metadata(&socket).is_ok_and(|entry| entry.file_type().is_socket()) {
+    if let Some(socket) = keyring_socket(config) {
         let address = if isolated {
-            "/harness/.dbus/socket".into()
+            SANDBOX_KEYRING.into()
         } else {
             socket
         };
@@ -134,11 +139,24 @@ fn environment(command: &mut Command, config: &ProfileConfig, isolated: bool) {
     }
 }
 
+fn keyring_socket(config: &ProfileConfig) -> Option<PathBuf> {
+    let directory = config.home.join(".dbus");
+    if !std::fs::symlink_metadata(&directory).is_ok_and(|entry| entry.is_dir()) {
+        return None;
+    }
+    let socket = directory.join("socket");
+    std::fs::symlink_metadata(&socket)
+        .is_ok_and(|entry| entry.file_type().is_socket())
+        .then_some(socket)
+}
+
 pub(super) struct Work {
     pub id: String,
     pub turn: String,
     pub prompt: String,
     pub conversation: Option<String>,
+    pub selection: Option<Value>,
+    pub config: ProfileConfig,
     pub cancel: CancellationToken,
     pub child: Child,
     pub runtime: Option<Arc<ProjectRuntime>>,
@@ -239,10 +257,35 @@ impl Work {
             }
             let frame: Value =
                 serde_json::from_slice(&line).map_err(|_| failure("AGY_PROTOCOL_INVALID"))?;
+            let first = !initialized;
             if self.frame(&frame, output, &mut initialized)? {
                 return Ok(());
             }
+            if first && initialized && self.conversation.is_none() {
+                if let Some(native) = &output.conversation {
+                    self.bind(native).await;
+                }
+            }
         }
+    }
+
+    async fn bind(&self, native: &str) {
+        let started = std::time::Instant::now();
+        let (config, public, native) = (self.config.clone(), self.id.clone(), native.to_owned());
+        let result = tokio::task::spawn_blocking(move || bindings::save(&config, &public, &native))
+            .await
+            .unwrap_or_else(|_| Err(Error::internal()));
+        crate::core::events::emit(
+            if result.is_ok() {
+                crate::core::events::Level::Debug
+            } else {
+                crate::core::events::Level::Warn
+            },
+            "harness.agy.binding",
+            json!({"operation":"harness_turn","operationId":self.turn,"stage":"bind-conversation",
+                "result":if result.is_ok() {"success"} else {"failure"},
+                "code":result.err().map(|error|error.code),"elapsedMs":started.elapsed().as_millis()}),
+        );
     }
 
     fn frame(
@@ -298,19 +341,7 @@ impl Work {
                 return Ok(status);
             }
         }
-        if let Some(pid) = self
-            .child
-            .id()
-            .and_then(|id| rustix::process::Pid::from_raw(id as i32))
-        {
-            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-        }
-        let _ = self.child.start_kill();
-        tokio::time::timeout(Duration::from_secs(5), self.child.wait())
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .ok_or_else(|| Error::unknown("AGY_CLEANUP_UNKNOWN"))
+        terminate(&mut self.child).await
     }
 
     fn finish(&self, output: Output, result: &Result<(), Error>) {
@@ -404,9 +435,29 @@ impl Work {
 
     fn admit(&mut self, result: Result<(), Error>) {
         if let Some(accepted) = self.accepted.take() {
+            if result.is_ok() && self.selection.is_some() {
+                if let Some(session) = self.sessions.lock().unwrap().get_mut(&self.id) {
+                    session.selection = self.selection.clone();
+                }
+            }
             let _ = accepted.send(result);
         }
     }
+}
+
+pub(super) async fn terminate(child: &mut Child) -> Result<std::process::ExitStatus, Error> {
+    if let Some(pid) = child
+        .id()
+        .and_then(|id| rustix::process::Pid::from_raw(id as i32))
+    {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+    let _ = child.start_kill();
+    tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| Error::unknown("AGY_CLEANUP_UNKNOWN"))
 }
 
 fn admission_error(error: Error) -> Error {
@@ -436,7 +487,7 @@ fn terminal(result: &Value, output: &mut Output, initialized: bool) -> Result<bo
     Ok(true)
 }
 
-fn conversation_id(value: &Value) -> Result<&str, Error> {
+pub(super) fn conversation_id(value: &Value) -> Result<&str, Error> {
     value
         .as_str()
         .filter(|value| {
@@ -460,7 +511,7 @@ fn append(target: &mut String, text: &str) -> Result<(), Error> {
     Ok(())
 }
 
-async fn diagnostics(mut reader: impl AsyncReadExt + Unpin) -> Option<&'static str> {
+pub(super) async fn diagnostics(mut reader: impl AsyncReadExt + Unpin) -> Option<&'static str> {
     let mut chunk = [0; 4096];
     let mut result = None;
     while let Ok(size) = reader.read(&mut chunk).await {
@@ -486,6 +537,6 @@ fn classify(text: &str) -> Option<&'static str> {
     }
 }
 
-fn failure(code: &'static str) -> Error {
+pub(super) fn failure(code: &'static str) -> Error {
     Error::new(axum::http::StatusCode::BAD_GATEWAY, code)
 }

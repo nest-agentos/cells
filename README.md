@@ -387,11 +387,13 @@ Codex 项目会话列表批量使用 Cells 私有的 SQLite 标题索引。节�
 
 ### Google Antigravity
 
-使用 [profiles/agy.example.toml](profiles/agy.example.toml) 添加 `kind = "agy"`。为运行 Cells 的系统用户创建 profile 指定的私有目录，权限为 `0700`。Cells 通过 `POST /v1/api/harness/profiles` 发布当前主体获准使用的 Harness，客户端按能力呈现入口。
+使用 [profiles/agy.example.toml](profiles/agy.example.toml) 添加 `kind = "agy"`，并绑定获准使用该账号的主体。要共享 Cells 系统用户的终端会话，将 `home` 设为该用户实际的 HOME，例如 `/home/li`。Cells 从该 HOME 下的 `.gemini/antigravity-cli` 读取 agy 数据。Bubblewrap 项目只挂载 agy 数据目录和已配置的专用密钥环 socket。也可以保留一个私有的独立 HOME。
 
 个人 Google AI 订阅通过 Google OAuth 登录。使用 Firecracker guest 镜像时，通过 `vmm.sh agy-login <VM_ID>` 在同一 profile 中完成登录，专用密钥环和账户状态随根盘升级迁移。Gemini API Key 模式可按 Google 文档在 profile 的 `.gemini/antigravity-cli/settings.json` 设置 `"modelProvider": "gemini"`，并向 Cells 服务提供 `GEMINI_API_KEY`。[Google Antigravity CLI 认证](https://antigravity.google/docs/install/)
 
-Cells 通过 [headless NDJSON](https://antigravity.google/docs/cli/headless/) 创建会话、流式处理文本、续接同一原生对话和中断当前轮次，项目执行仍使用当前项目的目录、挂载及网络策略。该适配器的会话索引和最近 12 轮记录目前属于 Cells 进程生命周期。CLI 按自身规则处理工具权限，网页审批、附件和原生模型列表暂未接入。
+Cells 从 `agy models` 获取当前账号的模型及可用推理等级。会话列表只读 agy 1.5 的 `conversation_summaries.db`，按授权的项目目录筛选。每次查询最多检查 10,000 条候选摘要，SQLite 的筛选和排序可能读取更多索引条目。列表分页显示匹配的摘要。
+
+Cells 通过 [headless NDJSON](https://antigravity.google/docs/cli/headless/) 创建会话、流式处理文本、续接同一原生对话和中断当前轮次。项目执行使用当前项目的目录、挂载及网络策略。续接可使用原生对话的上下文，网页显示 Cells 当前进程内记录的最近 12 轮。CLI 按自身规则处理工具权限，网页审批和附件暂未接入。
 
 ### Claude Code
 

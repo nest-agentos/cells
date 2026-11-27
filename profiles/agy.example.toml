@@ -1,5 +1,6 @@
 # Append to the Cells configuration and bind it to an existing principal.
-# Keep this directory private. agy uses it as HOME for credentials and conversation state.
+# Set home to the Cells user's actual HOME to share their terminal agy profile.
+# This example uses the managed Firecracker profile.
 [[harnesses]]
 id = "agy"
 kind = "agy"

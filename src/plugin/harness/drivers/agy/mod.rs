@@ -1,4 +1,7 @@
-//! Google Antigravity's documented headless protocol.
+//! Google Antigravity's headless protocol and native catalogs.
+mod bindings;
+mod catalog;
+mod models;
 mod process;
 #[cfg(test)]
 mod tests;
@@ -22,11 +25,13 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[derive(Clone)]
 struct Session {
     summary: Value,
     conversation: Option<String>,
     turns: VecDeque<Value>,
     cancel: Option<CancellationToken>,
+    selection: Option<Value>,
 }
 
 type Sessions = Arc<Mutex<BTreeMap<String, Session>>>;
@@ -35,6 +40,7 @@ pub struct Agy {
     config: ProfileConfig,
     runtime: Option<Arc<ProjectRuntime>>,
     sessions: Sessions,
+    models: tokio::sync::Mutex<models::Catalog>,
     events: Arc<Mutex<Events>>,
     admission: tokio::sync::Mutex<()>,
     stop: CancellationToken,
@@ -56,6 +62,7 @@ impl Agy {
             runtime,
             events: Arc::new(Mutex::new(events)),
             sessions: Arc::default(),
+            models: Default::default(),
             admission: Default::default(),
             stop: CancellationToken::new(),
             tasks: Default::default(),
@@ -89,39 +96,81 @@ impl Agy {
             conversation: None,
             turns: VecDeque::new(),
             cancel: None,
+            selection: None,
         });
         Ok(json!({"session":session.summary}))
     }
 
-    fn list(&self, args: &Value) -> Result<Value, Error> {
+    async fn list(&self, args: &Value) -> Result<Value, Error> {
         if args["archived"] == true {
             return Ok(json!({"sessions":[],"nextCursor":null}));
         }
-        let sessions = self.sessions.lock().unwrap();
-        let mut rows = sessions
-            .values()
-            .map(|session| &session.summary)
-            .collect::<Vec<_>>();
-        rows.sort_by_key(|row| {
-            (
-                std::cmp::Reverse(row["updatedAt"].as_i64()),
-                row["id"].as_str(),
-            )
-        });
         let (offset, limit) = bounds(args)?;
+        let mut rows = self.local_summaries();
+        let local = rows
+            .iter()
+            .filter_map(|row| row["id"].as_str().map(str::to_owned))
+            .collect::<std::collections::HashSet<_>>();
+        let native = self
+            .native_sessions(None, offset + limit + local.len() + 1)
+            .await?;
+        rows.extend(
+            native
+                .into_iter()
+                .map(|session| session.summary)
+                .filter(|row| row["id"].as_str().is_some_and(|id| !local.contains(id))),
+        );
+        rows.sort_by(|left, right| {
+            right["updatedAt"]
+                .as_i64()
+                .cmp(&left["updatedAt"].as_i64())
+                .then_with(|| left["id"].as_str().cmp(&right["id"].as_str()))
+        });
         let end = (offset + limit).min(rows.len());
-        let page = rows.get(offset..end).ok_or_else(Error::invalid)?;
+        let page = &rows[offset.min(end)..end];
         Ok(json!({"sessions":page,"nextCursor":(end < rows.len()).then(|| end.to_string())}))
     }
 
-    fn session(&self, name: &str, args: &Value) -> Result<Value, Error> {
+    fn local_summaries(&self) -> Vec<Value> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .values()
+            .map(|session| session.summary.clone())
+            .collect()
+    }
+
+    async fn find_session(&self, id: &str) -> Result<Session, Error> {
+        if let Some(session) = self.sessions.lock().unwrap().get(id).cloned() {
+            return Ok(session);
+        }
+        if !bindings::draft_id(id) && process::conversation_id(&json!(id)).is_err() {
+            return Err(Error::not_found("ENOENT"));
+        }
+        let native = self
+            .native_sessions(Some(id), 1)
+            .await?
+            .pop()
+            .ok_or_else(|| Error::not_found("ENOENT"))?;
+        Ok(Session {
+            summary: native.summary,
+            conversation: Some(native.id),
+            turns: VecDeque::new(),
+            cancel: None,
+            selection: None,
+        })
+    }
+
+    async fn session(&self, name: &str, args: &Value) -> Result<Value, Error> {
         let id = string(args, "sessionId")?;
-        let sessions = self.sessions.lock().unwrap();
-        let session = sessions.get(id).ok_or_else(|| Error::not_found("ENOENT"))?;
+        let session = self.find_session(id).await?;
         if name != "harness_session_read" {
             return Ok(json!({"session":session.summary}));
         }
         let (offset, limit) = bounds(args)?;
+        if offset == 0 && session.turns.is_empty() && session.conversation.is_some() {
+            return Ok(json!({"session":session.summary,"turns":null,"nextCursor":null}));
+        }
         let end = (offset + limit).min(session.turns.len());
         if offset > end {
             return Err(Error::invalid());
@@ -142,22 +191,27 @@ impl Agy {
         let id = string(args, "sessionId")?;
         let turn = string(args, "requestId")?;
         let prompt = process::prompt(args)?;
+        let selection = self.select_models(args).await?;
         let admission = self.admission.lock().await;
-        let (cwd, conversation) = self.target(id)?;
+        let target = self.target(id).await?;
+        let cwd = string(&target.summary, "cwd")?;
+        let conversation = target.conversation.clone();
         let permit = process::slot()?;
         if let Some(runtime) = &self.runtime {
             runtime.begin(id, turn).await?;
         }
-        let child = self.launch(id, turn, args, &cwd, conversation.as_deref())?;
+        let child = self.launch(id, turn, selection.as_ref(), cwd, conversation.as_deref())?;
         *dispatched = true;
         let cancel = self.stop.child_token();
-        self.start_turn(id, turn, &prompt, cancel.clone());
+        self.start_turn(id, turn, &prompt, cancel.clone(), target);
         let (accepted, receipt) = tokio::sync::oneshot::channel();
         let work = process::Work {
             id: id.into(),
             turn: turn.into(),
             prompt,
             conversation,
+            selection,
+            config: self.config.clone(),
             cancel,
             child,
             runtime: self.runtime.clone(),
@@ -176,24 +230,42 @@ impl Agy {
         Ok(json!({"turnId":turn}))
     }
 
-    fn target(&self, id: &str) -> Result<(String, Option<String>), Error> {
+    async fn target(&self, id: &str) -> Result<Session, Error> {
         self.check()?;
-        let sessions = self.sessions.lock().unwrap();
-        let session = sessions.get(id).ok_or_else(|| Error::not_found("ENOENT"))?;
-        if session.cancel.is_some() {
+        let cached = self.sessions.lock().unwrap().contains_key(id);
+        let session = self.find_session(id).await?;
+        if session.cancel.is_some() || session.summary["resumable"] != true {
             return Err(Error::busy());
         }
-        Ok((
-            string(&session.summary, "cwd")?.into(),
-            session.conversation.clone(),
-        ))
+        if cached && session.conversation.is_some() {
+            self.check_native_target(id, &session).await?;
+        }
+        let sessions = self.sessions.lock().unwrap();
+        if !sessions.contains_key(id) && sessions.len() >= 128 {
+            return Err(Error::too_many("AGY_SESSION_LIMIT"));
+        }
+        Ok(session)
+    }
+
+    async fn check_native_target(&self, id: &str, session: &Session) -> Result<(), Error> {
+        match self.native_sessions(Some(id), 1).await?.pop() {
+            Some(native) if native.summary["resumable"] != true => Err(Error::busy()),
+            Some(native)
+                if Some(&native.id) != session.conversation.as_ref()
+                    || native.summary["cwd"] != session.summary["cwd"] =>
+            {
+                Err(Error::conflict("AGY_SESSION_CHANGED"))
+            }
+            None if !bindings::draft_id(id) => Err(Error::not_found("ENOENT")),
+            _ => Ok(()),
+        }
     }
 
     fn launch(
         &self,
         id: &str,
         turn: &str,
-        args: &Value,
+        selection: Option<&Value>,
         cwd: &str,
         conversation: Option<&str>,
     ) -> Result<tokio::process::Child, Error> {
@@ -205,7 +277,7 @@ impl Agy {
                 self.runtime.as_deref(),
                 cwd,
                 conversation,
-                args,
+                selection,
             )
         };
         if let Some(runtime) = &self.runtime {
@@ -217,10 +289,20 @@ impl Agy {
         child
     }
 
-    fn start_turn(&self, id: &str, turn: &str, prompt: &str, cancel: CancellationToken) {
+    fn start_turn(
+        &self,
+        id: &str,
+        turn: &str,
+        prompt: &str,
+        cancel: CancellationToken,
+        target: Session,
+    ) {
         let mut sessions = self.sessions.lock().unwrap();
-        let session = sessions.get_mut(id).unwrap();
+        let session = sessions.entry(id.into()).or_insert(target);
         session.summary["status"] = json!("active");
+        session.summary["loaded"] = json!(true);
+        session.summary["owned"] = json!(true);
+        session.summary["interruptible"] = json!(true);
         session.summary["activeTurnId"] = json!(turn);
         if session.summary["title"] == "" {
             session.summary["title"] = json!(prompt
@@ -261,7 +343,7 @@ impl Agy {
         self.check()?;
         match name {
             "harness_create" => self.create(args),
-            "harness_resume" => self.session(name, args),
+            "harness_resume" => self.session(name, args).await,
             "harness_turn" => self.turn(args, dispatched).await,
             "harness_interrupt" => self.interrupt(args),
             _ => Err(Error::unsupported()),
@@ -284,7 +366,7 @@ impl HarnessDriver for Agy {
         json!({"id":self.config.id,"kind":"agy","projectRuntime":self.config.projects,
             "workspaces":self.config.workspaces.iter().map(|workspace|json!({"id":workspace.id})).collect::<Vec<_>>(),
             "capabilities":{"workingDirectory":self.config.projects,"history":true,
-                "historyWithoutUsage":true,"create":true,"resume":true,"interrupt":true,
+                "historyWithoutUsage":true,"create":true,"resume":true,"interrupt":true,"models":true,
                 "interactions":false,"sessionChannels":false,"attachments":[]}})
     }
 
@@ -310,8 +392,9 @@ impl HarnessDriver for Agy {
         Box::pin(async move {
             self.check()?;
             match name {
-                "harness_sessions" => self.list(&args),
-                "harness_session_info" | "harness_session_read" => self.session(name, &args),
+                "harness_sessions" => self.list(&args).await,
+                "harness_session_info" | "harness_session_read" => self.session(name, &args).await,
+                "harness_models" => self.read_models(&args).await,
                 _ => Err(Error::unsupported()),
             }
         })
@@ -359,7 +442,7 @@ fn bounds(args: &Value) -> Result<(usize, usize), Error> {
         .unwrap_or("0")
         .parse::<usize>()
         .ok()
-        .filter(|offset| *offset <= 128)
+        .filter(|offset| *offset <= 10_000)
         .ok_or_else(Error::invalid)?;
     let limit = args["limit"].as_u64().unwrap_or(50).clamp(1, 100) as usize;
     Ok((offset, limit))
@@ -367,4 +450,18 @@ fn bounds(args: &Value) -> Result<(usize, usize), Error> {
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+fn diagnostic<T>(stage: &str, started: std::time::Instant, result: &Result<T, Error>) {
+    use crate::core::events::{emit, Level};
+    emit(
+        if result.is_ok() {
+            Level::Debug
+        } else {
+            Level::Warn
+        },
+        "harness.agy.catalog",
+        json!({"stage":stage,"result":if result.is_ok() {"success"} else {"failure"},
+            "code":result.as_ref().err().map(|error| error.code),"elapsedMs":started.elapsed().as_millis()}),
+    );
 }
