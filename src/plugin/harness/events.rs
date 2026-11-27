@@ -11,6 +11,7 @@ pub struct Events {
     changed: tokio::sync::watch::Sender<u64>,
     pub epoch: String,
     pub(super) site_bridge: std::sync::Weak<super::bridge::Bridge>,
+    pub(super) codex_home: Option<std::path::PathBuf>,
     pub runtime: Option<std::sync::Arc<crate::projects::runtime::ProjectRuntime>>,
     next: u64,
     bytes: usize,
@@ -32,6 +33,7 @@ impl Events {
             epoch: bytes.iter().map(|b| format!("{b:02x}")).collect(),
             runtime: None,
             site_bridge: Default::default(),
+            codex_home: None,
             next: 0,
             bytes: 0,
             entries: VecDeque::new(),
@@ -53,6 +55,13 @@ impl Events {
             return Err(Error::too_large("EFBIG"));
         }
         self.track(&message)?;
+        if let Some(home) = &self.codex_home {
+            match message["method"].as_str() {
+                Some("turn/completed") => super::codex::titles::schedule(home, "turn-completed"),
+                Some("thread/name/updated") => super::codex::titles::schedule(home, "name-updated"),
+                _ => {}
+            }
+        }
         self.heads.observe(&message);
         let command = self.commands.observe(&message);
         self.last_activity = std::time::Instant::now();

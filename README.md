@@ -381,6 +381,8 @@ Codex 提供 `harness_rename`、`harness_archive`、`harness_unarchive`、`harne
 `harness_turn.attachments` 接受最多 5 个内联 text/image：UTF-8 文本每个 64 KiB，PNG/JPEG/WebP 图片解码每个 256 KiB，编码内容总计 512 KiB。拒绝非法名称、二进制文本、宿主路径、远程 URL、其他图片格式和超限内容，在启动 turn 前完成验证。MCP JSON body 上限为 2 MiB，以容纳合法附件的 JSON 转义；其他 JSON 路由仍为 512 KiB。
 
 
+Codex 项目会话列表批量使用 Cells 私有的 SQLite 标题索引。节点启动、原生回合和标题事件会从 `session_index.jsonl` 增量同步名称，列表读取时也检查外部 Codex 写入。列表只补齐当前页的会话名称。原生改名确认后更新索引，索引失败时记录 `harness.catalog.titles`，保留原生回执并由后续同步补齐。
+
 ### Google Antigravity
 
 使用 [profiles/agy.example.toml](profiles/agy.example.toml) 添加 `kind = "agy"`。为运行 Cells 的系统用户创建 profile 指定的私有目录，权限为 `0700`。Cells 通过 `POST /v1/api/harness/profiles` 发布当前主体获准使用的 Harness，客户端按能力呈现入口。

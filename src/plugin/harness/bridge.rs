@@ -113,6 +113,7 @@ impl Bridge {
             let mut events = bridge.events.lock().unwrap();
             events.runtime = runtime.clone();
             events.site_bridge = Arc::downgrade(&bridge);
+            events.codex_home = Some(config.home.clone());
         }
         let events = bridge.events.clone();
         let stop = bridge.stop.clone();

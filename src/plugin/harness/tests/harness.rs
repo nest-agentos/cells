@@ -838,6 +838,11 @@ async fn native_management_preserves_history_and_never_adopts_or_replays_mutatio
     )
     .await;
     assert_eq!(renamed["result"]["session"]["title"], "Renamed title");
+    let title_index = rusqlite::Connection::open_with_flags(
+        root.path().join(".cells-session-titles.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ).unwrap();
+    let saved: String = title_index.query_row("SELECT name FROM titles WHERE id='session-1'", [], |row| row.get(0)).unwrap();
+    assert_eq!(saved, "Renamed title");
     assert_eq!(
         mutate(&service, "harness_rename", "rename-management", args).await,
         renamed

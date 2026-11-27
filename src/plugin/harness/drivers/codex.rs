@@ -1,6 +1,8 @@
 //! Codex-specific session semantics and native app-server protocol.
 #[path = "codex/local_catalog.rs"]
 mod local_catalog;
+#[path = "codex/titles.rs"]
+pub(super) mod titles;
 use super::{
     bridge::Bridge,
     config::{ProfileConfig, WorkspaceConfig},
@@ -45,6 +47,7 @@ pub struct Codex {
 }
 impl Codex {
     pub fn new(config: ProfileConfig) -> Self {
+        titles::schedule(&config.home, "startup");
         Self {
             channel_configs: Mutex::new(std::collections::BTreeMap::new()),
             selections: Mutex::new(std::collections::BTreeMap::new()),
@@ -509,6 +512,7 @@ impl Codex {
         }
         let result = result?;
         let turn = string(&result["turn"], "id").map_err(|_| Error::internal())?;
+        titles::schedule(&self.config.home, "turn-started");
         self.remember_turn_model(id, &params).await;
         if let Some(runtime) = &self.runtime {
             runtime.bind_turn(id, operation, turn);
@@ -570,12 +574,20 @@ impl Codex {
         if title.is_empty() || title.len() > 512 || title.chars().any(char::is_control) {
             return Err(Error::invalid());
         }
+        let id = string(&thread, "id")?.to_owned();
+        let previous_length = titles::source_length(&self.config.home);
         bridge
             .persistent_call(
                 "thread/name/set",
                 json!({"threadId":thread["id"],"name":title}),
             )
             .await?;
+        let home = self.config.home.clone();
+        let name = title.to_owned();
+        let trace = crate::core::trace::current();
+        let _ = tokio::task::spawn_blocking(move || crate::core::trace::sync_scope(trace, || {
+            titles::renamed(&home, &id, &name, previous_length);
+        })).await;
         thread["name"] = json!(title);
         Ok(thread)
     }

@@ -36,13 +36,18 @@ fn scan(config: &ProfileConfig, runtime: Option<&crate::projects::runtime::Proje
         Ok(json!({"id":row.get::<_,String>(0)?,"path":row.get::<_,String>(1)?,"cwd":row.get::<_,String>(2)?,"name":row.get::<_,Option<String>>(3)?,"preview":row.get::<_,Option<String>>(4)?,
             "createdAt":row.get::<_,i64>(5)?,"updatedAt":row.get::<_,i64>(6)?,"archived":row.get::<_,bool>(7)?,"status":{"type":"notLoaded"}}))
     }).map_err(schema_error)?;
-    rows.map(|row|row.map_err(schema_error)).collect::<Result<Vec<_>,_>>().map(Some)
+    let mut rows = rows.map(|row|row.map_err(schema_error)).collect::<Result<Vec<_>,_>>()?;
+    super::titles::decorate(&config.home, &mut rows);
+    Ok(Some(rows))
 }
 impl Codex {
     pub(super) async fn local_sessions(&self,args:&Value)->Result<Option<Value>,Error> {
         let config=self.config.clone(); let runtime=self.runtime.clone(); let input=args.clone();
         let started=std::time::Instant::now();
-        let result=tokio::task::spawn_blocking(move||scan(&config,runtime.as_deref(),&input)).await.map_err(|_|Error::internal())?;
+        let trace = crate::core::trace::current();
+        let result = tokio::task::spawn_blocking(move || crate::core::trace::sync_scope(trace, || {
+            scan(&config, runtime.as_deref(), &input)
+        })).await.map_err(|_| Error::internal())?;
         crate::core::events::emit(if result.is_err(){crate::core::events::Level::Warn}else{crate::core::events::Level::Debug},"harness.catalog.local",
             json!({"harness":"codex","stage":"read-index","result":if result.is_ok(){"success"}else{"failure"},"code":result.as_ref().err().map(|e|e.code),"durationMs":started.elapsed().as_millis()}));
         let Some(rows)=result? else {return Ok(None)};
@@ -108,6 +113,23 @@ mod tests {
         }
         assert_eq!(sessions[0]["title"], "First request");
         assert_eq!(sessions[1]["title"], "Named thread");
+    }
+
+    #[tokio::test]
+    async fn list_prefers_native_index_names_without_opening_history() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let db = Connection::open(home.path().join("state_5.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE threads(id TEXT,rollout_path TEXT,cwd TEXT,name TEXT,title TEXT,created_at INTEGER,updated_at INTEGER,archived INTEGER);").unwrap();
+        db.execute("INSERT INTO threads VALUES('session','missing.jsonl',?1,NULL,'## system',1,2,0)", [work.path().to_str().unwrap()]).unwrap();
+        std::fs::write(home.path().join("session_index.jsonl"), "{\"id\":\"session\",\"thread_name\":\"Saved conversation\"}\n").unwrap();
+        let config: ProfileConfig = toml::from_str(&format!(
+            "id='codex'\nkind='codex'\ncommand='/bin/false'\nhome={:?}\n[[workspaces]]\nid='p'\npath={:?}", home.path(), work.path())).unwrap();
+        let codex = Codex::new(config);
+        let page = codex.local_sessions(&json!({"limit": 1})).await.unwrap().unwrap();
+        assert_eq!(page["sessions"][0]["title"], "Saved conversation");
+        assert_eq!(db.query_row("SELECT title FROM threads", [], |row| row.get::<_, String>(0)).unwrap(), "## system");
+        assert!(codex.bridge.lock().await.is_none());
     }
 
     #[test]
