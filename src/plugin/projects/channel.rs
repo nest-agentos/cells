@@ -294,13 +294,12 @@ impl Channels {
         Ok(projection.as_array().unwrap().iter().any(|grant|
             grant["serverId"].as_str() == Some(server) && grant["uri"].as_str() == Some(uri)))
     }
-    /// Resource access requires an exact entry in the authorized skill's retained manifest.
+    /// Resource access requires an exact URI in the authorized skill grant.
     pub fn skill_resource_authorized(&self, token: &str, server: &str, skill_uri: &str, uri: &str) -> Result<bool, Error> {
         let projection = self.skill_projection(token)?;
         Ok(projection.as_array().unwrap().iter().any(|grant|
             grant["serverId"].as_str()==Some(server) && grant["uri"].as_str()==Some(skill_uri)
-            && grant["resources"].as_array().is_some_and(|resources|
-                resources.iter().any(|resource| resource["uri"].as_str()==Some(uri)))))
+            && crate::http::agent_skills::grants_resource(grant,uri)))
     }
     fn agent_inner(&self, token: &str, method: &str, args: &Value) -> Result<Value, Error> {
         let (project, scope, execution): (String, String, String) = {

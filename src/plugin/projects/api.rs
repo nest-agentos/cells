@@ -66,20 +66,16 @@ pub async fn call(
                         "operationId":args["scopeId"],"projectId":project.id,"stage":"binding","result":if resolved.is_ok(){"success"}else{"failure"},
                         "code":resolved.as_ref().err().map(|error|error.code),"elapsedMs":started.elapsed().as_millis()}));
                     let projection=resolved?;
-                    let server_id=state.auth.server_id().ok_or_else(Error::invalid)?;
-                    let local=Value::Array(projection.as_array().ok_or_else(Error::invalid)?.iter().filter(|grant|grant["serverId"].as_str()==Some(server_id)).cloned().collect());
-                    Ok(json!({"skills":crate::http::agent_skills::entries(&local,&project.id,project.revision)?}))
+                    let local=crate::http::agent_skills::local_projection(state,projection)?;
+                    let skills=crate::http::agent_skills::entries(&local,&project.id,project.revision)?;
+                    let modules=crate::http::agent_skills::module_versions(&local,&skills);
+                    Ok(json!({"skills":skills,"skillModules":modules}))
                 },
                 "project_channel_messages" if args["skillResourceUri"].is_string() => {
                     let started=std::time::Instant::now();let result=async {
                         let cwd=text(&args,"cwd")?;let scope=text(&args,"scopeId")?;let session=text(&args,"nativeSessionId")?;
                         let token=service.channels.bound_skill_token(&project.id,cwd,scope,session)?;
-                        let projection=service.channels.bound_skill_projection(&project.id,cwd,scope,session)?;
-                        let server_id=state.auth.server_id().ok_or_else(Error::invalid)?;let uri=text(&args,"skillResourceUri")?;
-                        if !projection.as_array().ok_or_else(Error::invalid)?.iter().any(|grant|grant["serverId"].as_str()==Some(server_id)
-                            &&grant["resources"].as_array().is_some_and(|items|items.iter().any(|item|item["uri"].as_str()==Some(uri)))) {
-                            return Err(Error::forbidden("SKILL_RESOURCE_UNKNOWN"));
-                        }
+                        let uri=text(&args,"skillResourceUri")?;
                         let value=crate::http::agent_skills::read(state,&token,uri).await?
                             .ok_or_else(||Error::forbidden("SKILL_RESOURCE_UNKNOWN"))?;
                         if service.channels.bound_skill_token(&project.id,cwd,scope,session)?!=token {return Err(Error::forbidden("CHANNEL_SESSION_SCOPE_CHANGED"));}

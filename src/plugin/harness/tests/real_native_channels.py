@@ -28,7 +28,7 @@ def main():
         model=http.server.ThreadingHTTPServer(('127.0.0.1',0),Model); threading.Thread(target=model.serve_forever,daemon=True).start()
         with socket.socket() as listener:listener.bind(('127.0.0.1',0)); port=listener.getsockname()[1]
         base=f'http://127.0.0.1:{port}'; token='fixture-token-0123456789abcdef'; config=root/'cells.toml'
-        config.write_text(f'listen="127.0.0.1:{port}"\nexecution=true\nserver_id="native-channel-test"\ntoken="{token}"\n[projects]\nroot={json.dumps(str(root/"catalog"))}\nnetwork=true\nisolation="none"\n[[exports]]\nalias="files"\npath={json.dumps(str(root/"files"))}\naccess="rw"\n[[harnesses]]\nid="{selected}"\nkind="{selected}"\ncommand={json.dumps(executable)}\nhome={json.dumps(str(home))}\nprojects=true\n')
+        config.write_text(f'listen="127.0.0.1:{port}"\nexecution=true\nserver_id="native-channel-test"\ntoken="{token}"\n[plugin_options.mcp]\nlisten="127.0.0.1:0"\n[projects]\nroot={json.dumps(str(root/"catalog"))}\nnetwork=true\nisolation="none"\n[[exports]]\nalias="files"\npath={json.dumps(str(root/"files"))}\naccess="rw"\n[[harnesses]]\nid="{selected}"\nkind="{selected}"\ncommand={json.dumps(executable)}\nhome={json.dumps(str(home))}\nprojects=true\n')
         env={'PATH':os.environ['PATH'],'HOME':str(root),'LANG':'C.UTF-8','ANTHROPIC_API_KEY':'local-fixture-key','ANTHROPIC_BASE_URL':f'http://127.0.0.1:{model.server_port}','DEEPSEEK_API_KEY':'local-fixture-key','DEEPSEEK_BASE_URL':f'http://127.0.0.1:{model.server_port}/v1'}
         log=(root/'cells.log').open('w+'); cells=subprocess.Popen([str(binary),str(config)],env=env,stdout=log,stderr=log)
         def request(path,data=None):

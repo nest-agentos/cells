@@ -74,7 +74,7 @@ async fn channel_relative_paths_follow_runtime_configuration_and_keep_legacy_cli
         let expected = format!("{}/{relative}",runtime.cwd());
         assert_eq!(runtime.channel_directory(relative).unwrap(),expected);
         use sha2::Digest;
-        let grant=json!({"serverId":server_id,"uri":"skill://example/SKILL.md","source":{"projectId":project["id"],"revision":project["revision"],"mountId":"home"},
+        let grant=json!({"serverId":server_id,"moduleId":"example","moduleVersion":"1","uri":"skill://example/SKILL.md","source":{"projectId":project["id"],"revision":project["revision"],"mountId":"home"},
             "frontmatter":{"name":"example","description":"Example"},"resources":[{"uri":"skill://example/SKILL.md","path":format!("{relative}/SKILL.md"),"size":bytes.len(),"digest":format!("sha256:{:x}",sha2::Sha256::digest(bytes))}]});
         let mut foreign=grant.clone();foreign["serverId"]=json!(if server_id=="node-one"{"node-two"}else{"node-one"});foreign["uri"]=json!("skill://other/SKILL.md");foreign["resources"][0]["uri"]=json!("skill://other/SKILL.md");
         let mut args = json!({"projectId":project["id"],"revision":project["revision"],"scopeId":"channel-test",
@@ -96,6 +96,7 @@ async fn channel_relative_paths_follow_runtime_configuration_and_keep_legacy_cli
         let result=call(&state,0,"project_channel_messages",metadata.clone()).await.unwrap();
         assert_eq!(result["skills"].as_array().unwrap().len(),1);
         assert_eq!(result["skills"][0]["uri"],"skill://example/SKILL.md");
+        assert_eq!(result["skillModules"],json!([{"uri":"skill://example/SKILL.md","moduleId":"example","moduleVersion":"1"}]));
         assert!(result["skills"][0]["resources"][0].get("path").is_none());
         assert!(result.get("token").is_none());
         let mut resource=metadata.clone();resource["skillsMetadata"]=json!(false);resource["skillResourceUri"]=json!("skill://example/SKILL.md");
