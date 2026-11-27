@@ -6,7 +6,12 @@ use std::{fs::{File, OpenOptions}, io::{Read, Write}, os::unix::fs::OpenOptionsE
 pub(super) fn load(config: &ProfileConfig) -> Result<String, String> {
     let directory = config.home.join(".cells/context-identities");
     std::fs::create_dir_all(&directory).map_err(|_| "Context identity directory unavailable")?;
-    let key = format!("{:x}", Sha256::digest(serde_json::json!([config.id, config.kind]).to_string().as_bytes()));
+    let material = if let Some(home) = &config.agy_home {
+        serde_json::json!([config.id, config.kind, home])
+    } else {
+        serde_json::json!([config.id, config.kind])
+    };
+    let key = format!("{:x}", Sha256::digest(material.to_string().as_bytes()));
     let path = directory.join(format!("{key}.id"));
     match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
         Ok(mut file) => {

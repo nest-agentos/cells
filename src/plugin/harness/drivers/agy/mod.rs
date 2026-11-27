@@ -81,6 +81,10 @@ impl Agy {
             &workspace.path,
             args,
         )?;
+        let cwd = match &self.runtime {
+            Some(runtime) if self.config.agy_home.is_some() => runtime.source_cwd(&cwd)?,
+            _ => cwd,
+        };
         let operation = string(args, "requestId")?;
         let id = format!(
             "agy-{:x}",

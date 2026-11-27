@@ -93,6 +93,9 @@ fn bind_resources(clients: &mut [Client], config: &Config, roots: &Exports) -> R
             .filter(|h| client.may_harness(&h.id))
         {
             resources.push(format!("harness:{}:{}", h.id, h.home.display()));
+            if let Some(home) = &h.agy_home {
+                resources.push(format!("harness-agy:{}:{}", h.id, home.display()));
+            }
         }
         resources.sort();
         client.bind_resources(&resources);
@@ -223,7 +226,10 @@ fn validate_harnesses(config: &Config, ids: &[String]) -> Result<(), String> {
             .home
             .canonicalize()
             .map_err(|_| "Harness home unavailable")?;
-        validate_harness_home(config, &root, owner)?;
+        validate_harness_home(config, &root, owner, false)?;
+        for path in crate::harness::config::shared_agy_paths(h)? {
+            validate_harness_home(config, &path, owner, true)?;
+        }
     }
     Ok(())
 }
@@ -231,8 +237,9 @@ fn validate_harness_home(
     config: &Config,
     root: &std::path::Path,
     owner: &str,
+    shared_agy: bool,
 ) -> Result<(), String> {
-    if !config.principals.is_empty() {
+    if shared_agy || !config.principals.is_empty() {
         for export in &config.exports {
             let path = std::path::Path::new(&export.path)
                 .canonicalize()
@@ -240,7 +247,8 @@ fn validate_harness_home(
             require_disjoint(
                 root,
                 &path,
-                "Harness homes must be outside every exported directory",
+                if shared_agy { "agy data must be outside every exported directory" }
+                else { "Harness homes must be outside every exported directory" },
             )?;
         }
     }
@@ -257,6 +265,9 @@ fn validate_harness_home(
             &path,
             "Different principals must use disjoint harness homes",
         )?;
+        for path in crate::harness::config::shared_agy_paths(other)? {
+            require_disjoint(root, &path, "Different principals must use disjoint harness homes")?;
+        }
     }
     Ok(())
 }

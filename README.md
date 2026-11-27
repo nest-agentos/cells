@@ -387,7 +387,7 @@ Codex 项目会话列表批量使用 Cells 私有的 SQLite 标题索引。节�
 
 ### Google Antigravity
 
-使用 [profiles/agy.example.toml](profiles/agy.example.toml) 添加 `kind = "agy"`，并绑定获准使用该账号的主体。要共享 Cells 系统用户的终端会话，将 `home` 设为该用户实际的 HOME，例如 `/home/li`。Cells 从该 HOME 下的 `.gemini/antigravity-cli` 读取 agy 数据。Bubblewrap 项目只挂载 agy 数据目录和已配置的专用密钥环 socket。也可以保留一个私有的独立 HOME。
+使用 [profiles/agy.example.toml](profiles/agy.example.toml) 添加 `kind = "agy"`，并绑定获准使用该账号的主体。`home` 存放 Cells 的私有状态和会话 ID 绑定。要共享终端会话，设置 `agy_home` 为该用户的 HOME，例如 `/home/li`。Cells 和终端使用 `agy_home/.gemini/antigravity-cli`，共享模式新建会话时保留项目的物理工作目录。Bubblewrap 项目只挂载 agy 数据目录和已配置的密钥环 socket。省略 `agy_home` 时，两类数据继续由 `home` 下的各自目录承载。
 
 个人 Google AI 订阅通过 Google OAuth 登录。使用 Firecracker guest 镜像时，通过 `vmm.sh agy-login <VM_ID>` 在同一 profile 中完成登录，专用密钥环和账户状态随根盘升级迁移。Gemini API Key 模式可按 Google 文档在 profile 的 `.gemini/antigravity-cli/settings.json` 设置 `"modelProvider": "gemini"`，并向 Cells 服务提供 `GEMINI_API_KEY`。[Google Antigravity CLI 认证](https://antigravity.google/docs/install/)
 

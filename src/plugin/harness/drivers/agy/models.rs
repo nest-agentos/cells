@@ -65,7 +65,7 @@ async fn discover(config: &ProfileConfig, stop: &CancellationToken) -> Result<Va
     process::environment(&mut command, config, false);
     let mut child = command
         .arg("models")
-        .current_dir(&config.home)
+        .current_dir(config.agy_home())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

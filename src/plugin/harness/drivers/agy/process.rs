@@ -76,7 +76,7 @@ pub(super) fn launch(
     let flags = arguments(conversation, selection);
     let socket = keyring_socket(config);
     let home = HarnessHome {
-        root: &config.home,
+        root: config.agy_home(),
         data_subdirectory: Some(AGY_DATA_DIRECTORY),
         socket: socket.as_deref().map(|path| (path, SANDBOX_KEYRING)),
     };
@@ -98,7 +98,7 @@ pub(super) fn launch(
     if let Some(runtime) = runtime {
         runtime.finish_environment(&mut command)?;
     }
-    command.env("HOME", &config.home);
+    command.env("HOME", config.agy_home());
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -117,7 +117,7 @@ pub(super) fn launch(
 pub(super) fn environment(command: &mut Command, config: &ProfileConfig, isolated: bool) {
     command
         .env_clear()
-        .env("HOME", &config.home)
+        .env("HOME", config.agy_home())
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
     command.as_std_mut().process_group(0);
     for key in ["PATH", "LANG", "USER", "GEMINI_API_KEY"] {
@@ -140,7 +140,7 @@ pub(super) fn environment(command: &mut Command, config: &ProfileConfig, isolate
 }
 
 fn keyring_socket(config: &ProfileConfig) -> Option<PathBuf> {
-    let directory = config.home.join(".dbus");
+    let directory = config.agy_home().join(".dbus");
     if !std::fs::symlink_metadata(&directory).is_ok_and(|entry| entry.is_dir()) {
         return None;
     }

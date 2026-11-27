@@ -22,6 +22,15 @@ pub fn load(path: &Path) -> Result<Config, Box<dyn std::error::Error>> {
     Ok(toml::from_str(&text)?)
 }
 
+pub fn check_policy(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    check_deployment_policy(&load(path).map_err(|_| "CELLS_CONFIG_INVALID")?)?;
+    Ok(())
+}
+
+pub fn check_deployment_policy(config: &Config) -> Result<(), String> {
+    super::inspect::policy(config).map(|_| ())
+}
+
 fn search_directories() -> Result<Vec<PathBuf>, String> {
     let working =
         std::env::current_dir().map_err(|_| "Cannot resolve the working directory".to_owned())?;
@@ -105,5 +114,39 @@ mod tests {
         let path = directory.path().join(DEFAULT_NAME);
         std::fs::write(&path, "listen = [unterminated").unwrap();
         assert!(load(&path).is_err());
+    }
+
+    #[test]
+    fn checks_shared_agy_policy_without_creating_cells_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("user");
+        let state = home.join(".cells-agy");
+        let native = home.join(".gemini/antigravity-cli");
+        let project = home.join("projects");
+        for dir in [&state, &native, &project] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let config_path = directory.path().join(DEFAULT_NAME);
+        let config = |private: &Path, exported: &Path| {
+            format!(
+            "listen='127.0.0.1:0'\nserver_id='agy-policy-test'\n[[principals]]\nid='owner'\ntoken='fixture-token-0123456789abcdef'\n\
+            [[exports]]\nalias='source'\npath={exported:?}\naccess='ro'\n\
+            [[harnesses]]\nid='agy'\nkind='agy'\ncommand='/bin/false'\nprincipal_id='owner'\nprojects=true\n\
+            home={private:?}\nagy_home={home:?}\n"
+        )
+        };
+        std::fs::write(&config_path, config(&state, &project)).unwrap();
+        check_policy(&config_path).unwrap();
+        assert!(!state.join(".cells").exists());
+        std::fs::write(&config_path, config(&home, &project)).unwrap();
+        assert!(check_policy(&config_path)
+            .unwrap_err()
+            .to_string()
+            .contains("Harness homes"));
+        std::fs::write(&config_path, config(&state, &native)).unwrap();
+        assert!(check_policy(&config_path)
+            .unwrap_err()
+            .to_string()
+            .contains("agy data"));
     }
 }

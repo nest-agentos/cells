@@ -212,6 +212,19 @@ impl ProjectRuntime {
             format!("{root}/{relative}")
         })
     }
+    pub(crate) fn source_cwd(&self, cwd: &str) -> Result<String, Error> {
+        let cwd = self.resolve_cwd(cwd)?;
+        let root = self.cwd();
+        let relative = Path::new(&cwd).strip_prefix(&root).map_err(|_| Error::invalid())?;
+        let state = self.state()?;
+        let physical = super::native::root(&state, &self.project)?;
+        if relative.as_os_str().is_empty() {
+            return Ok(physical);
+        }
+        let relative = relative.to_str().ok_or_else(Error::invalid)?;
+        self.working_directory(relative)?;
+        Ok(format!("{physical}/{relative}"))
+    }
     pub(crate) fn approval_policy(&self) -> Result<(u64, super::execution::HarnessApprovals), Error> {
         if self.project.access != "rw" { return Err(Error::forbidden("EROFS")); }
         let state = self.state()?;

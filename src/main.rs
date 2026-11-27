@@ -60,14 +60,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", cells::cli::HELP);
         return Ok(());
     }
-    if let [flag, path] = args.as_slice() {
+    if let [flag, path, options @ ..] = args.as_slice() {
         if flag == "--check-config" {
+            let policy = match options {
+                [] => path != "-",
+                [option] if option == "--policy" => true,
+                _ => return Err("Invalid --check-config options".into()),
+            };
             if path == "-" {
                 let text = std::io::read_to_string(std::io::stdin().lock())
                     .map_err(|_| "CELLS_CONFIG_INVALID")?;
-                toml::from_str::<cells::config::Config>(&text).map_err(|_| "CELLS_CONFIG_INVALID")?;
+                let config = toml::from_str::<cells::config::Config>(&text)
+                    .map_err(|_| "CELLS_CONFIG_INVALID")?;
+                if policy {
+                    launch::check_deployment_policy(&config)?;
+                }
             } else {
-                launch::load(std::path::Path::new(path)).map_err(|_| "CELLS_CONFIG_INVALID")?;
+                launch::check_policy(std::path::Path::new(path))?;
             }
             return Ok(());
         }

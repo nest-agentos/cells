@@ -65,6 +65,78 @@ fn native_row(db: &Connection, id: &str, cwd: &Path, busy: bool) {
     .unwrap();
 }
 
+#[tokio::test]
+async fn agy_reads_the_shared_index_and_keeps_id_bindings_in_cells_home() {
+    let private = tempfile::tempdir().unwrap();
+    let user = tempfile::tempdir().unwrap();
+    let mut profile = profile(private.path());
+    profile.agy_home = Some(user.path().into());
+    let db = native_index(&profile);
+    native_row(&db, NATIVE_ID, private.path(), false);
+    let agy = Agy::new(profile, None);
+    let list = agy.read("harness_sessions", json!({})).await.unwrap();
+    assert_eq!(list["sessions"][0]["id"], NATIVE_ID);
+    let created = agy
+        .execute(
+            "harness_create",
+            &json!({"workspaceId":"project","requestId":"create"}),
+        )
+        .await
+        .unwrap();
+    let id = &created["session"]["id"];
+    let args = json!({"sessionId":id,"requestId":"first","prompt":"first"});
+    agy.execute("harness_turn", &args).await.unwrap();
+    assert_eq!(
+        settled(&agy, id, "first").await["session"]["lastTurnResult"],
+        "completed"
+    );
+    assert!(private
+        .path()
+        .join(".cells-agy-session-bindings.sqlite")
+        .is_file());
+    assert!(!user
+        .path()
+        .join(".cells-agy-session-bindings.sqlite")
+        .exists());
+    agy.drain().await;
+}
+
+#[tokio::test]
+async fn agy_shared_project_draft_uses_the_terminal_working_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    let nested = workspace.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    let path = root.path().join("project-index");
+    let config = toml::from_str(&format!(
+        "listen='127.0.0.1:0'\nserver_id='agy-project-test'\ntoken='fixture-token-0123456789abcdef'\n\
+        [projects]\nroot={path:?}\n[[exports]]\nalias='work'\npath={workspace:?}\naccess='rw'\n"
+    ))
+    .unwrap();
+    let state = crate::app::State::from_config(&config).unwrap();
+    let project = crate::projects::call(
+        &state,
+        0,
+        "project_register",
+        json!({"name":"Shared AGY fixture","alias":"work","path":"","access":"rw"}),
+    )
+    .await
+    .unwrap();
+    let id = project["project"]["id"].as_str().unwrap();
+    let service = state
+        .services
+        .require::<crate::projects::ProjectService>()
+        .unwrap();
+    let runtime = ProjectRuntime::new(&state, 0, service.get(0, id).unwrap()).unwrap();
+    let mut profile = profile(root.path());
+    profile.agy_home = Some(root.path().into());
+    let driver = Agy::new(profile, Some(Arc::new(runtime)));
+    let draft = driver
+        .create(&json!({"workspaceId":id,"requestId":"draft","directory":"nested"}))
+        .unwrap();
+    assert_eq!(draft["session"]["cwd"], nested.to_str().unwrap());
+}
+
 #[test]
 fn agy_profile_discovers_without_claiming_slash_command_outputs() {
     let home = tempfile::tempdir().unwrap();

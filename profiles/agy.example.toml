@@ -1,12 +1,14 @@
 # Append to the Cells configuration and bind it to an existing principal.
-# Set home to the Cells user's actual HOME to share their terminal agy profile.
-# This example uses the managed Firecracker profile.
+# Keep the Cells state directory private.
+# On a host with an existing terminal agy profile, set agy_home to that user's HOME.
+# The managed Firecracker profile uses home for both when agy_home is omitted.
 [[harnesses]]
 id = "agy"
 kind = "agy"
 principal_id = "owner"
 command = "/usr/local/bin/agy"
 home = "/home/agent/.cells-agy"
+# agy_home = "/home/USER"
 projects = true
 
 # Requires execution=true, project network access and an execute grant for the principal.

@@ -48,6 +48,7 @@ async fn switches_remove_routes_and_discovery_without_opening_disabled_services(
             kind: "unknown".into(),
             command: "".into(),
             home: root.path().join("missing-home"),
+            agy_home: None,
             principal_id: None,
             projects: false,
             workspaces: vec![],

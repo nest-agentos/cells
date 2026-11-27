@@ -4,7 +4,7 @@ use crate::{
     core::ids,
 };
 use serde::Deserialize;
-use std::{collections::HashSet, path::PathBuf};
+use std::{collections::HashSet, path::{Path, PathBuf}};
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,6 +17,7 @@ pub struct ProfileConfig {
     pub command: String,
     #[serde(default)]
     pub home: PathBuf,
+    pub agy_home: Option<PathBuf>,
     pub principal_id: Option<String>,
     #[serde(default)]
     pub projects: bool,
@@ -29,9 +30,31 @@ pub struct ProfileConfig {
 pub(crate) const AGY_DATA_DIRECTORY: &str = ".gemini/antigravity-cli";
 
 impl ProfileConfig {
-    pub(crate) fn agy_data(&self) -> PathBuf {
-        self.home.join(AGY_DATA_DIRECTORY)
+    pub(crate) fn agy_home(&self) -> &Path {
+        self.agy_home.as_deref().unwrap_or(&self.home)
     }
+
+    pub(crate) fn agy_data(&self) -> PathBuf {
+        self.agy_home().join(AGY_DATA_DIRECTORY)
+    }
+}
+
+pub(crate) fn shared_agy_paths(profile: &ProfileConfig) -> Result<Vec<PathBuf>, String> {
+    let Some(home) = &profile.agy_home else { return Ok(Vec::new()); };
+    if profile.kind != "agy" {
+        return Err("agy_home is only available for agy profiles".into());
+    }
+    let home = directory(home)?;
+    let data = home.join(AGY_DATA_DIRECTORY);
+    if directory(&data)? != data {
+        return Err("agy data directory must be inside agy_home without symlinks".into());
+    }
+    let keyring = home.join(".dbus");
+    let mut paths = vec![data];
+    if std::fs::symlink_metadata(&keyring).is_ok_and(|metadata| metadata.is_dir()) {
+        paths.push(keyring);
+    }
+    Ok(paths)
 }
 
 #[derive(Clone, Deserialize)]
@@ -92,6 +115,10 @@ pub fn validate_with_plugins(
         }
         if profile.home.as_os_str().is_empty() {profile.home = default_home(&profile.kind)?;}
         profile.home = directory(&profile.home)?;
+        shared_agy_paths(profile)?;
+        if let Some(home) = &mut profile.agy_home {
+            *home = directory(home)?;
+        }
         let mut workspaces = HashSet::new();
         for workspace in &mut profile.workspaces {
             if !workspaces.insert(workspace.id.clone()) || !ids::is_identifier(&workspace.id) {
