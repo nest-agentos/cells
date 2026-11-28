@@ -107,9 +107,7 @@ impl Codex {
                 session["writerLock"] =
                     super::writer_lock::inspect(&self.config.home, string(&args, "sessionId")?);
                 attach_recovery(&bridge, &mut session);
-                if let Some(revision) = self.history_revision(&thread).await? {
-                    session["historyRevision"] = json!(revision);
-                }
+                apply_history_metadata(&mut session, self.history_metadata(&thread).await?);
                 if args["digestProjection"] != true {
                     super::usage::attach(&mut session, self.thread_usage(&thread).await);
                 }
@@ -657,7 +655,7 @@ impl Codex {
         let mut thread = self.summary(bridge, id).await?;
         let digest_head = (args["digestProjection"] == true).then(|| self.session(&thread));
         // Capture before reading; a concurrent append must remain visible to the next reconciliation.
-        let revision = self.history_revision(&thread).await?;
+        let metadata = self.history_metadata(&thread).await?;
         let mut page = self.page(bridge, &thread, args).await?;
         if args["toolDetail"] == "summary" {
             if let Some(turns) = page["turns"].as_array_mut() {
@@ -672,9 +670,7 @@ impl Codex {
         if args["digestProjection"] != true { restore_history_head(&mut thread, args); }
         let mut session = self.session(&thread);
         if let Some(head) = digest_head {session["lastTurnId"] = head["lastTurnId"].clone(); session["lastTurnResult"] = head["lastTurnResult"].clone();}
-        if let Some(revision) = revision {
-            session["historyRevision"] = json!(revision);
-        }
+        apply_history_metadata(&mut session, metadata);
         session["writerLock"] = super::writer_lock::inspect(&self.config.home, id);
         attach_recovery(bridge, &mut session);
         if !args["cursor"].is_string() && args["digestProjection"] != true && args["includeUsage"] != false {
@@ -740,12 +736,12 @@ impl Codex {
         .await
         .map_err(|_| Error::internal())?
     }
-    async fn history_revision(&self, thread: &Value) -> Result<Option<String>, Error> {
+    async fn history_metadata(&self, thread: &Value) -> Result<Option<super::history::LogMetadata>, Error> {
         if !thread["path"].is_string() {
             return Ok(None);
         }
-        match super::history::revision(&self.config.home, &self.history_path(thread)?).await {
-            Ok(revision) => Ok(Some(revision)),
+        match super::history::metadata(&self.config.home, &self.history_path(thread)?).await {
+            Ok(metadata) => Ok(Some(metadata)),
             Err(error) if error.code == "ENOENT" => Ok(None),
             Err(error) => Err(error),
         }
@@ -1046,6 +1042,14 @@ fn log_history_terminals(args: &Value, page: &Value, started: std::time::Instant
             "stage":"terminal_projection","result":"success","terminalCount":count,
             "durationMs":started.elapsed().as_millis() as u64}),
         );
+    }
+}
+
+fn apply_history_metadata(session: &mut Value, metadata: Option<super::history::LogMetadata>) {
+    let Some(metadata) = metadata else { return };
+    session["historyRevision"] = json!(metadata.revision);
+    if metadata.modified_at > session["updatedAt"].as_i64().unwrap_or(0) {
+        session["updatedAt"] = json!(metadata.modified_at);
     }
 }
 

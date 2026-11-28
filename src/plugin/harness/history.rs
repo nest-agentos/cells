@@ -6,8 +6,13 @@ use std::{
     path::Path,
 };
 
-/** File identity and change metadata only; never hash or expose transcript content. */
-pub async fn revision(home: &Path, path: &str) -> Result<String, Error> {
+pub(super) struct LogMetadata {
+    pub revision: String,
+    pub modified_at: i64,
+}
+
+/// Reuse the authorized file stat for revision and last write time.
+pub(super) async fn metadata(home: &Path, path: &str) -> Result<LogMetadata, Error> {
     let home = home.to_owned();
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -24,7 +29,10 @@ pub async fn revision(home: &Path, path: &str) -> Result<String, Error> {
             stat.ctime(),
             stat.ctime_nsec()
         );
-        Ok(format!("{:x}", sha2::Sha256::digest(identity.as_bytes())))
+        Ok(LogMetadata {
+            revision: format!("{:x}", sha2::Sha256::digest(identity.as_bytes())),
+            modified_at: stat.mtime().saturating_mul(1000).saturating_add(stat.mtime_nsec() / 1_000_000),
+        })
     })
     .await
     .map_err(|_| Error::internal())?

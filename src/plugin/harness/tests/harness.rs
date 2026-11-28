@@ -353,14 +353,19 @@ for line in sys.stdin:
     assert_eq!(revision.len(), 64);
     let info = service.call("harness_session_info", json!({"profileId":"codex","sessionId":"native"})).await.unwrap();
     assert_eq!(info["session"]["historyRevision"], revision);
+    let before = info["session"]["updatedAt"].as_i64().unwrap();
+    assert_eq!(history["session"]["updatedAt"], before);
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new().append(true).open(root.path().join("sessions/native.jsonl")).unwrap();
     writeln!(file, "{}", json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"text":"Latest external reply"}]}})).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(before as u64 + 500)).unwrap();
     let info = service.call("harness_session_info", json!({"profileId":"codex","sessionId":"native"})).await.unwrap();
     assert_ne!(info["session"]["historyRevision"], revision);
+    assert_eq!(info["session"]["updatedAt"], before + 500);
     let updated = service.call("harness_session_read", json!({"profileId":"codex","sessionId":"native","toolDetail":"summary"})).await.unwrap();
     assert_eq!(updated["turns"][0]["items"][0]["content"][0]["text"], "Latest external reply");
     assert_eq!(updated["session"]["historyRevision"], info["session"]["historyRevision"]);
+    assert_eq!(updated["session"]["updatedAt"], before + 500);
     service.close().await;
 }
 
