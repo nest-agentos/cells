@@ -136,7 +136,7 @@ pub(super) async fn request(frame: &Value, work: &process::Work) -> Option<Reply
     let reject = option(options, "reject_once");
     let tool = &params["toolCall"];
     let read = read_grant(tool, work);
-    let native = native_tool(tool) && (tool["name"] != "read_file" || read.is_some());
+    let native = native_tool(tool) && (tool["kind"] != "read" || read.is_some());
     if let Some(decision) = automatic(work, native, read.as_ref()) {
         let selected = if decision.allows() {
             allow.as_ref()
@@ -185,28 +185,55 @@ fn automatic(work: &process::Work, native: bool, read: Option<&ReadGrant>) -> Op
         .then_some(Decision::RepeatedRead)
 }
 
-fn native_tool(tool: &Value) -> bool {
-    matches!(
-        (tool["name"].as_str(), tool["kind"].as_str()),
-        (Some("read_file"), Some("read"))
-            | (Some("run_command"), Some("execute"))
-            | (
-                Some(
-                    "apply_patch"
-                        | "write_to_file"
-                        | "replace_file_content"
-                        | "multi_replace_file_content"
-                ),
-                Some("edit")
+pub(super) fn native_tool(tool: &Value) -> bool {
+    let name = tool["name"].as_str();
+    if name.is_some_and(|value| value.starts_with("mcp__")) {
+        return false;
+    }
+    match tool["kind"].as_str() {
+        Some("read") => matches!(
+            name,
+            None | Some(
+                "read_file"
+                    | "view_file"
+                    | "list_dir"
+                    | "find_by_name"
+                    | "grep_search"
+                    | "view_file_outline"
+                    | "view_code_item"
             )
-    )
+        ),
+        Some("execute") => matches!(name, None | Some("run_command")),
+        Some("edit" | "delete" | "move") => matches!(
+            name,
+            None | Some(
+                "edit_file"
+                    | "write_file"
+                    | "apply_patch"
+                    | "write_to_file"
+                    | "replace_file_content"
+                    | "multi_replace_file_content"
+            )
+        ),
+        _ => false,
+    }
+}
+
+pub(super) fn tool_path(tool: &Value) -> Option<&str> {
+    tool["locations"][0]["path"]
+        .as_str()
+        .or_else(|| tool["rawInput"]["Path"].as_str())
+        .or_else(|| tool["rawInput"]["path"].as_str())
+        .or_else(|| tool["rawInput"]["TargetFile"].as_str())
+        .or_else(|| tool["rawInput"]["AbsolutePath"].as_str())
+        .filter(|path| !path.is_empty())
 }
 
 fn read_grant(tool: &Value, work: &process::Work) -> Option<ReadGrant> {
-    if tool["name"] != "read_file" || tool["kind"] != "read" {
+    if tool["kind"] != "read" {
         return None;
     }
-    let path = Path::new(tool["rawInput"]["Path"].as_str()?);
+    let path = Path::new(tool_path(tool)?);
     if !path.is_absolute()
         || path
             .components()
@@ -287,13 +314,7 @@ fn event(
     if reject {
         decisions.push("decline");
     }
-    let title: String = tool["title"]
-        .as_str()
-        .unwrap_or("AGY")
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(200)
-        .collect();
+    let title = sanitize(tool["title"].as_str().unwrap_or("AGY"), 200);
     let method = if tool["kind"] == "edit" {
         "item/fileChange/requestApproval"
     } else {
@@ -301,6 +322,33 @@ fn event(
     };
     let mut params =
         json!({"threadId":work.id,"turnId":work.turn,"toolName":title,"decisions":decisions});
+    if let Some(path) = tool_path(tool).map(|value| sanitize(value, 512)) {
+        params["path"] = json!(path);
+    }
+    let command = (tool["kind"] == "execute")
+        .then(|| {
+            tool["rawInput"]["CommandLine"]
+                .as_str()
+                .or_else(|| tool["rawInput"]["command"].as_str())
+                .or_else(|| tool["rawInput"]["cmd"].as_str())
+        })
+        .flatten()
+        .filter(|value| !value.is_empty())
+        .map(|value| sanitize(value, 512));
+    if let Some(command) = &command {
+        params["command"] = json!(command);
+    }
+    let reason = tool["reason"]
+        .as_str()
+        .or_else(|| tool["rawInput"]["reason"].as_str())
+        .or_else(|| tool["description"].as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| sanitize(value, 512))
+        .or_else(|| (title != "AGY" && !title.is_empty()).then(|| title.clone()));
+    if let Some(reason) = reason {
+        params["reason"] = json!(reason);
+    }
     if grant {
         approval_policy::offer_for_request(&work.events.lock().unwrap(), &mut params);
     }
@@ -316,4 +364,11 @@ fn event(
         }
     }
     json!({"id":id,"method":method,"params":params})
+}
+
+fn sanitize(text: &str, limit: usize) -> String {
+    text.chars()
+        .filter(|c| !c.is_control())
+        .take(limit)
+        .collect()
 }

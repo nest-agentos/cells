@@ -204,7 +204,7 @@ impl Exchange {
                 }
             }
             Some("session/request_permission") if !frame["id"].is_null() => {
-                if let Some((session, work, _)) =
+                if let Some((_, work, _)) =
                     turn.filter(|(session, _, _)| frame["params"]["sessionId"] == *session)
                 {
                     work.observe_admission();
@@ -283,6 +283,12 @@ fn update(
                 work.delta(output, text)?;
             }
         }
+        Some("agent_thought_chunk") if update["content"]["type"] == "text" => {
+            if let Some(text) = update["content"]["text"].as_str() {
+                work.thought_delta(output, text);
+            }
+        }
+        Some("tool_call" | "tool_call_update") => work.tool_update(output, update),
         Some("usage_update") => work.context(&update["used"], &update["size"]),
         _ => (),
     }

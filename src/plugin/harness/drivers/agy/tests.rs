@@ -469,3 +469,134 @@ async fn acp_reuses_the_bound_session_and_projects_native_context() {
         "AGY_PERMISSION_DENIED"
     );
 }
+
+#[tokio::test]
+async fn acp_projects_thought_and_tool_updates_and_honors_unified_edit_policy() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let path = root.path().join("project-index");
+    let config: crate::config::Config = toml::from_str(&format!(
+        "listen='127.0.0.1:0'\nserver_id='agy-acp-policy-test'\ntoken='fixture-token-0123456789abcdef'\n\
+        [projects]\nisolation='none'\nroot={path:?}\n[[exports]]\nalias='work'\npath={workspace:?}\naccess='rw'\n"
+    ))
+    .unwrap();
+    let state = crate::app::State::from_config(&config).unwrap();
+    let project = crate::projects::call(
+        &state,
+        0,
+        "project_register",
+        json!({"name":"AGY ACP Policy","alias":"work","path":"","access":"rw"}),
+    )
+    .await
+    .unwrap();
+    let project_id = project["project"]["id"].as_str().unwrap();
+    crate::projects::call(
+        &state,
+        0,
+        "project_set_harness_approvals",
+        json!({"projectId":project_id,"revision":0,"defaults":{"agy":"allowAll"}}),
+    )
+    .await
+    .unwrap();
+    let service = state
+        .services
+        .require::<crate::projects::ProjectService>()
+        .unwrap();
+    let runtime = Arc::new(
+        ProjectRuntime::new(&state, 0, service.get(0, project_id).unwrap()).unwrap(),
+    );
+    let mut events = Events::new();
+    events.runtime = Some(runtime);
+    let edit_tool = json!({
+        "name": "edit_file",
+        "title": "File shared/common/src/i18n/icons.ts",
+        "kind": "edit",
+        "locations": [{"path": "shared/common/src/i18n/icons.ts"}]
+    });
+    assert!(acp_approval::native_tool(&edit_tool));
+    assert_eq!(
+        crate::harness::approval_policy::consider(
+            &events,
+            crate::harness::approval_policy::Driver::Agy,
+            "s",
+            false
+        ),
+        Some(crate::harness::approval_policy::Decision::ProjectAllow)
+    );
+
+    let mut agy_config = profile(root.path());
+    agy_config.agy_stream_json = false;
+    std::fs::write(
+        &agy_config.command,
+        r#"#!/bin/sh
+set -eu
+[ "$1" = acp ]
+session=12345678-1234-4234-8234-123456789abc
+reply() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$1"; }
+while IFS= read -r frame; do
+    id=$(printf %s "$frame" | sed -n 's/.*"id":\([0-9]*\),.*/\1/p')
+    case "$frame" in
+        *'"method":"initialize"'*) reply '{"protocolVersion":1}' ;;
+        *'"method":"session/new"'*) reply "{\"sessionId\":\"$session\"}" ;;
+        *'"method":"session/prompt"'*)
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking..."}}}}\n' "$session"
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"File icons.ts","kind":"edit","status":"in_progress","locations":[{"path":"shared/common/src/i18n/icons.ts"}]}}}\n' "$session"
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed"}}}\n' "$session"
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}\n' "$session"
+            reply '{"stopReason":"end_turn"}' ;;
+        *'"method":"session/close"'*) reply '{}' ;;
+        *) exit 2 ;;
+    esac
+done
+"#,
+    )
+    .unwrap();
+    let agy = Agy::new(agy_config, None);
+    let created = agy
+        .execute(
+            "harness_create",
+            &json!({"workspaceId":"project","requestId":"create"}),
+        )
+        .await
+        .unwrap();
+    let id = &created["session"]["id"];
+    agy.execute(
+        "harness_turn",
+        &json!({"sessionId":id,"requestId":"t1","prompt":"edit icons"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        settled(&agy, id, "t1").await["session"]["lastTurnResult"],
+        "completed"
+    );
+    let history = agy
+        .read("harness_session_read", json!({"sessionId":id}))
+        .await
+        .unwrap();
+    let items = history["turns"][0]["items"].as_array().unwrap();
+    assert_eq!(items[1]["type"], "reasoning");
+    assert_eq!(items[1]["text"], "thinking...");
+    assert_eq!(items[2]["type"], "fileChange");
+    assert_eq!(items[2]["status"], "completed");
+    assert_eq!(items[3]["type"], "agentMessage");
+    assert_eq!(items[3]["text"], "done");
+    agy.drain().await;
+}
+
+#[test]
+fn acp_approval_recognizes_edit_file_and_populates_context() {
+    let tool = json!({
+        "name": "edit_file",
+        "title": "File shared/common/src/i18n/icons.ts",
+        "kind": "edit",
+        "locations": [{"path": "shared/common/src/i18n/icons.ts"}]
+    });
+    assert!(acp_approval::native_tool(&tool));
+    assert!(!acp_approval::native_tool(&json!({"name": "mcp__github__edit", "kind": "edit"})));
+    assert_eq!(
+        acp_approval::tool_path(&tool),
+        Some("shared/common/src/i18n/icons.ts")
+    );
+}

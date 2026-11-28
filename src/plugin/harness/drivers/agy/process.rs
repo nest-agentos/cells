@@ -192,6 +192,16 @@ pub(super) struct Work {
 pub(super) struct Output {
     pub conversation: Option<String>,
     pub response: String,
+    pub reasoning: String,
+    pub reasoning_completed: bool,
+    pub tools: Vec<ToolEntry>,
+}
+
+pub(super) struct ToolEntry {
+    pub raw_id: String,
+    pub raw: Value,
+    pub item: Value,
+    pub completed: bool,
 }
 
 impl Work {
@@ -374,12 +384,79 @@ impl Work {
     }
 
     pub(super) fn delta(&self, output: &mut Output, delta: &str) -> Result<(), Error> {
+        self.complete_reasoning(output);
         append(&mut output.response, delta)?;
         self.emit(
             "item/agentMessage/delta",
             json!({"threadId":self.id,"turnId":self.turn,"itemId":self.item_id(),"delta":delta}),
         );
         Ok(())
+    }
+
+    pub(super) fn thought_delta(&self, output: &mut Output, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        append_bounded(&mut output.reasoning, delta);
+        self.emit(
+            "item/reasoning/textDelta",
+            json!({"threadId":self.id,"turnId":self.turn,"itemId":self.reasoning_item_id(),"delta":delta}),
+        );
+    }
+
+    fn complete_reasoning(&self, output: &mut Output) {
+        if output.reasoning.is_empty() || output.reasoning_completed {
+            return;
+        }
+        output.reasoning_completed = true;
+        let item = self.reasoning_item(&output.reasoning);
+        self.emit(
+            "item/completed",
+            json!({"threadId":self.id,"turnId":self.turn,"item":item}),
+        );
+    }
+
+    pub(super) fn tool_update(&self, output: &mut Output, update: &Value) {
+        let Some(raw_id) = update["toolCallId"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        let id = format!("{}-tool-{raw_id}", self.turn);
+        let index = output.tools.iter().position(|entry| entry.raw_id == raw_id);
+        let is_new = index.is_none();
+        let entry = match index {
+            Some(index) => &mut output.tools[index],
+            None => {
+                if output.tools.len() >= 128 {
+                    return;
+                }
+                output.tools.push(ToolEntry {
+                    raw_id: raw_id.to_owned(),
+                    raw: json!({"id":id,"turnId":self.turn}),
+                    item: Value::Null,
+                    completed: false,
+                });
+                output.tools.last_mut().unwrap()
+            }
+        };
+        merge_tool_raw(&mut entry.raw, update);
+        let item = crate::harness::presentation::item(&entry.raw).unwrap_or_else(|| entry.raw.clone());
+        entry.item = item.clone();
+        let terminal = matches!(
+            item["status"].as_str(),
+            Some("completed" | "failed" | "cancelled")
+        );
+        if is_new && !terminal {
+            self.emit(
+                "item/started",
+                json!({"threadId":self.id,"turnId":self.turn,"item":item}),
+            );
+        } else if terminal && !entry.completed {
+            entry.completed = true;
+            self.emit(
+                "item/completed",
+                json!({"threadId":self.id,"turnId":self.turn,"item":item}),
+            );
+        }
     }
 
     pub(super) fn context(&self, used: &Value, size: &Value) {
@@ -457,7 +534,6 @@ impl Work {
         });
         session.summary["updatedAt"] = json!(now());
         session.cancel = None;
-        let items = self.items(output.response);
         let admitted = session
             .turns
             .back()
@@ -465,12 +541,20 @@ impl Work {
         if admitted {
             session.turns.pop_back();
         }
+        let (items, pending) = self.collect_items(
+            output.response,
+            output.reasoning,
+            output.reasoning_completed,
+            output.tools,
+            admitted,
+            status,
+        );
         session
             .turns
             .push_back(json!({"id":self.turn,"status":status,"items":items,"error":result.as_ref().err().map(|error|json!({"code":error.code,"message":error.code}))}));
         trim_turns(&mut session.turns);
         self.complete(
-            items.into_iter().skip(usize::from(admitted)),
+            pending.into_iter(),
             status,
             result.as_ref().err().map(|error| error.code),
         );
@@ -497,15 +581,52 @@ impl Work {
             "content":[{"type":"text","text":self.prompt}],"turnId":self.turn,"status":"completed"})
     }
 
-    fn items(&self, response: String) -> Vec<Value> {
+    fn collect_items(
+        &self,
+        response: String,
+        reasoning: String,
+        reasoning_completed: bool,
+        tools: Vec<ToolEntry>,
+        admitted: bool,
+        turn_status: &str,
+    ) -> (Vec<Value>, Vec<Value>) {
         let mut items = vec![self.user_item()];
-        if !response.is_empty() {
-            items.push(
-                json!({"id":self.item_id(),"type":"agentMessage","text":response,
-                "turnId":self.turn,"status":"completed"}),
-            );
+        let mut pending = if admitted { Vec::new() } else { items.clone() };
+        if !reasoning.is_empty() {
+            let item = self.reasoning_item(&reasoning);
+            if !reasoning_completed {
+                pending.push(item.clone());
+            }
+            items.push(item);
         }
-        items
+        let fallback_status = if turn_status == "completed" {
+            "completed"
+        } else {
+            turn_status
+        };
+        for mut tool in tools {
+            if !tool.completed {
+                tool.item["status"] = json!(fallback_status);
+                pending.push(tool.item.clone());
+            }
+            items.push(tool.item);
+        }
+        if !response.is_empty() {
+            let item = json!({"id":self.item_id(),"type":"agentMessage","text":response,
+                "turnId":self.turn,"status":"completed"});
+            pending.push(item.clone());
+            items.push(item);
+        }
+        (items, pending)
+    }
+
+    fn reasoning_item(&self, text: &str) -> Value {
+        json!({"id":self.reasoning_item_id(),"type":"reasoning","text":text,
+            "turnId":self.turn,"status":"completed"})
+    }
+
+    fn reasoning_item_id(&self) -> String {
+        format!("{}-reasoning", self.turn)
     }
 
     fn complete(&self, items: impl Iterator<Item = Value>, status: &str, code: Option<&str>) {
@@ -631,6 +752,65 @@ fn append(target: &mut String, text: &str) -> Result<(), Error> {
     }
     target.push_str(text);
     Ok(())
+}
+
+fn append_bounded(target: &mut String, text: &str) {
+    let room = MAX_TEXT.saturating_sub(target.len());
+    if room == 0 {
+        return;
+    }
+    if text.len() <= room {
+        target.push_str(text);
+        return;
+    }
+    let mut end = room;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    target.push_str(&text[..end]);
+}
+
+fn merge_tool_raw(raw: &mut Value, update: &Value) {
+    let kind = update["kind"]
+        .as_str()
+        .or_else(|| raw["acpKind"].as_str())
+        .unwrap_or("other")
+        .to_owned();
+    raw["acpKind"] = json!(kind);
+    raw["type"] = json!(match kind.as_str() {
+        "execute" => "commandExecution",
+        "edit" | "delete" | "move" => "fileChange",
+        _ => "functionCall",
+    });
+    if let Some(name) = update["name"].as_str().or_else(|| update["title"].as_str()) {
+        raw["name"] = json!(name);
+    }
+    if !update["rawInput"].is_null() {
+        raw["arguments"] = update["rawInput"].clone();
+        if kind == "execute" {
+            if let Some(command) = update["rawInput"]["CommandLine"]
+                .as_str()
+                .or_else(|| update["rawInput"]["command"].as_str())
+                .or_else(|| update["rawInput"]["cmd"].as_str())
+            {
+                raw["command"] = json!(command);
+            }
+        }
+    }
+    if let Some(locations) = update["locations"].as_array() {
+        let paths: Vec<Value> = locations
+            .iter()
+            .filter_map(|loc| loc["path"].as_str().map(|path| json!(path)))
+            .collect();
+        if !paths.is_empty() {
+            raw["paths"] = json!(paths);
+        }
+    }
+    raw["status"] = json!(match update["status"].as_str() {
+        Some("completed") => "completed",
+        Some("failed" | "cancelled") => "failed",
+        _ => "inProgress",
+    });
 }
 
 pub(super) async fn diagnostics(mut reader: impl AsyncReadExt + Unpin) -> Option<&'static str> {

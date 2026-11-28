@@ -178,12 +178,14 @@ impl Agy {
     }
 
     async fn metrics(&self, args: &Value) -> Result<Value, Error> {
+        let started = std::time::Instant::now();
         let id = string(args, "sessionId")?;
         let session = self.find_session(id).await?;
         let mut metrics = super::metrics::empty();
         if let Some(context) = session.context {
             metrics["contextWindow"] = context;
         }
+        super::metrics::report(args, &metrics, started);
         Ok(json!({"sessionId":id,"metrics":metrics}))
     }
 
