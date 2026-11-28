@@ -183,6 +183,9 @@ fn assistant(context: &mut Context, frame: &Value) -> Result<(), Error> {
     let blocks = frame["message"]["content"]
         .as_array()
         .ok_or_else(Error::invalid)?;
+    if let Some(model) = executed_model(frame) {
+        context.session.lock().unwrap()["executedModel"] = model;
+    }
     for (index, block) in blocks.iter().enumerate() {
         if let Some(item) = item(block, &format!("{uuid}:{index}"), &context.turn) {
             let mut item = item;
@@ -201,6 +204,13 @@ fn assistant(context: &mut Context, frame: &Value) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+pub(super) fn executed_model(frame: &Value) -> Option<Value> {
+    if frame["type"] != "assistant" || !frame["parent_tool_use_id"].is_null() || frame["isSidechain"] == true {
+        return None;
+    }
+    let message = &frame["message"];
+    super::super::models::executed(&message["model"], &message["effort"], &Value::Null)
 }
 pub fn item(block: &Value, id: &str, turn: &str) -> Option<Value> {
     let mut value = match block["type"].as_str()? {

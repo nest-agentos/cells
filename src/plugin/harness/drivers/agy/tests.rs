@@ -65,6 +65,86 @@ fn native_row(db: &Connection, id: &str, cwd: &Path, busy: bool) {
     .unwrap();
 }
 
+fn history_fixture(profile: &ProfileConfig, native_id: &str, stored_id: &str) -> Connection {
+    let path = profile.agy_data().join("conversations");
+    std::fs::create_dir_all(&path).unwrap();
+    let db = Connection::open(path.join(format!("{native_id}.db"))).unwrap();
+    db.execute_batch("CREATE TABLE trajectory_meta(cascade_id TEXT);
+        CREATE TABLE steps(idx INTEGER PRIMARY KEY,step_type INTEGER,step_format INTEGER,step_payload BLOB);
+        CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY,data BLOB);")
+        .unwrap();
+    db.execute("INSERT INTO trajectory_meta VALUES (?1)", [stored_id]).unwrap();
+    db
+}
+
+fn history_step(db: &Connection, index: i64, user: bool, text: &str) {
+    let (kind, field, text_tag) = if user {(14, 0x9a, 0x12)} else {(15, 0xa2, 0x0a)};
+    let mut body = vec![text_tag, text.len() as u8];
+    body.extend_from_slice(text.as_bytes());
+    if !user {
+        body.extend_from_slice(b"\x1a\x06hidden\x32\x06opaque");
+    }
+    let step = [&[field, 1, body.len() as u8], body.as_slice()].concat();
+    db.execute("INSERT INTO steps VALUES (?1,?2,0,?3)", params![index, kind, step]).unwrap();
+}
+
+#[tokio::test]
+async fn cold_history_restores_a_bound_session_and_keeps_pagination_stable_on_append() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = profile(root.path());
+    let id = format!("agy-{}", "a".repeat(64));
+    bindings::save(&profile, &id, NATIVE_ID).unwrap();
+    native_row(&native_index(&profile), NATIVE_ID, root.path(), false);
+    let db = history_fixture(&profile, NATIVE_ID, NATIVE_ID);
+    let generation = b"\x0a\x10\x9a\x01\x0dfixture-model";
+    db.execute("INSERT INTO gen_metadata VALUES (1,?1)", [generation.as_slice()]).unwrap();
+    history_step(&db, 0, true, "original prompt");
+    history_step(&db, 3, false, "original answer");
+    let agy = Agy::new(profile, None);
+    let first = agy.read("harness_session_read", json!({"sessionId":id,"limit":1})).await.unwrap();
+    assert_eq!(first["turns"][0]["items"][0]["text"], "original answer");
+    assert_eq!(first["session"]["executedModel"]["modelId"], "fixture-model");
+    history_step(&db, 6, false, "newer answer");
+    let earlier = agy.read("harness_session_read", json!({"sessionId":id,"cursor":first["nextCursor"]})).await.unwrap();
+    assert_eq!(earlier["turns"][0]["items"][0]["content"][0]["text"], "original prompt");
+    assert!(earlier["nextCursor"].is_null());
+    agy.execute("harness_turn", &json!({"sessionId":id,"requestId":"after-refresh","prompt":"another prompt"})).await.unwrap();
+    let combined = settled(&agy, &json!(id), "after-refresh").await;
+    assert_eq!(combined["turns"][0]["items"].as_array().unwrap().len(), 3);
+    assert_eq!(combined["turns"][1]["items"][1]["text"], "hello");
+}
+
+#[tokio::test]
+async fn cold_history_denies_a_database_for_a_different_conversation() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = profile(root.path());
+    native_row(&native_index(&profile), NATIVE_ID, root.path(), false);
+    history_fixture(&profile, NATIVE_ID, FOREIGN_ID);
+    let agy = Agy::new(profile, None);
+    let result = agy.read("harness_session_read", json!({"sessionId":NATIVE_ID})).await;
+    assert_eq!(result.unwrap_err().code, "AGY_HISTORY_IDENTITY_MISMATCH");
+}
+
+#[tokio::test]
+#[ignore = "Read-only smoke with an explicitly supplied AGY account and authorized workspace"]
+async fn agy_real_profile_history() {
+    let home = std::env::var("CELLS_AGY_SMOKE_HOME").unwrap();
+    let agy_home = std::env::var("CELLS_AGY_SMOKE_NATIVE_HOME").unwrap();
+    let workspace = std::env::var("CELLS_AGY_SMOKE_WORKSPACE").unwrap();
+    let id = std::env::var("CELLS_AGY_SMOKE_SESSION").unwrap();
+    let config = toml::from_str(&format!("id='agy'\nkind='agy'\ncommand='/bin/false'\nhome={home:?}\nagy_home={agy_home:?}\n[[workspaces]]\nid='p'\npath={workspace:?}")).unwrap();
+    let agy = Agy::new(config, None);
+    let started = std::time::Instant::now();
+    let first = agy.read("harness_session_read", json!({"sessionId":id})).await.unwrap();
+    let items = first["turns"][0]["items"].as_array().unwrap();
+    let users = items.iter().filter(|item| item["type"] == "userMessage").count();
+    let responses = items.iter().filter(|item| item["type"] == "agentMessage").count();
+    println!("agy history users={users} responses={responses} model={} elapsed_ms={}",
+        first["session"]["executedModel"]["modelId"], started.elapsed().as_millis());
+    assert_eq!(first["session"]["id"], id);
+    assert!(users > 0 && responses > 0);
+}
+
 #[tokio::test]
 async fn agy_reads_the_shared_index_and_keeps_id_bindings_in_cells_home() {
     let private = tempfile::tempdir().unwrap();
@@ -370,14 +450,15 @@ const ACP_PEER: &str = r#"#!/bin/sh
 set -eu
 [ "$1" = acp ]
 session=12345678-1234-4234-8234-123456789abc
+config='[{"id":"model","currentValue":"gemini-3.1-pro"},{"id":"thought_level","currentValue":"high"}]'
 reply() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$1"; }
 while IFS= read -r frame; do
     id=$(printf %s "$frame" | sed -n 's/.*"id":\([0-9]*\),.*/\1/p')
     case "$frame" in
         *'"method":"initialize"'*) reply '{"protocolVersion":1}' ;;
-        *'"method":"session/new"'*) reply "{\"sessionId\":\"$session\"}" ;;
+        *'"method":"session/new"'*) reply "{\"sessionId\":\"$session\",\"configOptions\":$config}" ;;
         *'"method":"session/resume"'*) case "$frame" in *"\"sessionId\":\"$session\""*) ;; *) exit 2;; esac
-            reply "{\"sessionId\":\"$session\"}" ;;
+            reply "{\"sessionId\":\"$session\",\"configOptions\":$config}" ;;
         *'"method":"session/prompt"'*)
             case "$frame" in *denial*)
                 printf '{"jsonrpc":"2.0","id":"approval","method":"session/request_permission","params":{"sessionId":"%s"}}\n' "$session"
@@ -448,10 +529,13 @@ async fn acp_reuses_the_bound_session_and_projects_native_context() {
         } else {
             "completed"
         };
-        assert_eq!(
-            settled(&agy, id, turn).await["session"]["lastTurnResult"],
-            expected
-        );
+        let history = settled(&agy, id, turn).await;
+        assert_eq!(history["session"]["lastTurnResult"], expected);
+        assert_eq!(history["session"]["executedModel"], if expected == "completed" {
+            json!({"modelId":"gemini-3.1-pro","reasoningEffort":"high"})
+        } else {
+            Value::Null
+        });
     }
     let metrics = agy
         .read("harness_session_metrics", json!({"sessionId":id}))

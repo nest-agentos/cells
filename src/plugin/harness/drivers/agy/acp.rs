@@ -47,6 +47,7 @@ impl Exchange {
             _ if self.denied => return Err(Error::forbidden("AGY_PERMISSION_DENIED")),
             _ => return Err(process::failure("AGY_ACP_INCOMPLETE")),
         }
+        output.executed_model = output.configured_model.take();
         tokio::time::timeout(
             Duration::from_secs(4),
             self.request("session/close", json!({"sessionId":session})),
@@ -94,8 +95,10 @@ impl Exchange {
         if work.runtime.is_some() {
             reply = self.set_option(&session, reply, "mode", "default").await?;
         }
-        self.configure(&session, work.selection.as_ref(), reply)
+        let configured = self
+            .configure(&session, work.selection.as_ref(), reply)
             .await?;
+        output.configured_model = reported_model(&configured);
         Ok(session)
     }
 
@@ -104,9 +107,9 @@ impl Exchange {
         session: &str,
         selection: Option<&Value>,
         mut reply: Value,
-    ) -> Result<(), Error> {
+    ) -> Result<Value, Error> {
         let Some(selection) = selection else {
-            return Ok(());
+            return Ok(reply);
         };
         for (field, config) in [("modelId", "model"), ("reasoningEffort", "thought_level")] {
             let Some(value) = selection[field].as_str() else {
@@ -114,7 +117,7 @@ impl Exchange {
             };
             reply = self.set_option(session, reply, config, value).await?;
         }
-        Ok(())
+        Ok(reply)
     }
 
     async fn set_option(
@@ -257,6 +260,13 @@ fn config_option<'a>(reply: &'a Value, id: &str) -> Option<&'a Value> {
         .find(|row| row["id"] == id)
 }
 
+fn reported_model(reply: &Value) -> Option<Value> {
+    let model = &config_option(reply, "model")?["currentValue"];
+    let effort = config_option(reply, "thought_level")
+        .map_or(&Value::Null, |option| &option["currentValue"]);
+    super::super::models::executed(model, effort, &Value::Null)
+}
+
 fn update(
     params: &Value,
     session: &str,
@@ -293,6 +303,7 @@ fn update(
         Some("tool_call" | "tool_call_update") => work.tool_update(output, update),
         Some("plan") if update["entries"].is_array() => work.activity.progress(),
         Some("usage_update") => work.context(&update["used"], &update["size"]),
+        Some("config_option_update") => output.configured_model = reported_model(update),
         _ => (),
     }
     Ok(())

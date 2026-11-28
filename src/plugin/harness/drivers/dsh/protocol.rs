@@ -45,11 +45,13 @@ impl Cursor {
 }
 pub fn session(row: &Value, owned: bool, archived: bool) -> Value {
     let title = &row["projections"]["values"]["title"];
+    let used = &row["modelSelection"]["lastUsed"];
+    let executed = super::super::models::executed(&used["model"], &used["reasoningEffort"], &used["provider"]);
     json!({"id":row["sessionId"],"title":title.as_str().or(title["title"].as_str()).unwrap_or(""),
         "cwd":row["cwd"],"status":if row["running"]==true{"active"}else{"idle"},
         "createdAt":row["createdAt"],"updatedAt":row["updatedAt"],"parentSessionId":row["parentSessionId"],
         "owned":owned,"resumable":!archived,"forkable":false,"archived":archived,
-        "modelSelection":row["modelSelection"],
+        "modelSelection":row["modelSelection"],"executedModel":executed,
         "archiveAllowed":!archived && row["running"] != true})
 }
 pub fn history_records(records: &[Value], session: &str) -> Vec<Value> {
@@ -380,6 +382,15 @@ pub(super) fn terminal_result(reason: &Value) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn session_reports_executed_selection_and_ignores_pending_selection() {
+        let row = json!({"sessionId":"s","modelSelection":{
+            "next":{"provider":"new","model":"queued","reasoningEffort":"low"},
+            "lastUsed":{"provider":"actual","model":"answered","reasoningEffort":"high"}
+        }});
+        assert_eq!(session(&row, true, false)["executedModel"],
+            json!({"providerId":"actual","modelId":"answered","reasoningEffort":"high"}));
+    }
     #[test]
     fn failed_turn_is_visible_live_and_after_history_reload_without_replaying_a_prompt() {
         let event = json!({"seq":3,"time":1794097654712_i64,"type":"turn/end",

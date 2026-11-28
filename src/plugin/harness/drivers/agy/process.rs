@@ -174,6 +174,7 @@ pub(super) struct Work {
     pub turn: String,
     pub prompt: String,
     pub conversation: Option<String>,
+    pub native_before: Option<i64>,
     pub selection: Option<Value>,
     pub config: ProfileConfig,
     pub cancel: CancellationToken,
@@ -193,6 +194,8 @@ pub(super) struct Work {
 #[derive(Default)]
 pub(super) struct Output {
     pub conversation: Option<String>,
+    pub configured_model: Option<Value>,
+    pub executed_model: Option<Value>,
     pub response: String,
     pub reasoning: String,
     pub reasoning_completed: bool,
@@ -234,6 +237,8 @@ impl Work {
             .map(channel::ChannelHome::close)
             .transpose();
         let result = result.and(cleanup.map(|_| ()));
+        let model_reported = output.executed_model.is_some();
+        let effort_reported = output.executed_model.as_ref().is_some_and(|model| model["reasoningEffort"].is_string());
         self.finish(output, &result);
         self.admit(result);
         crate::core::events::emit(
@@ -244,7 +249,7 @@ impl Work {
             },
             "harness.agy.turn",
             json!({"operation":"harness_turn","operationId":self.turn,"sessionId":self.id,
-                "transport":transport,
+                "transport":transport,"modelReported":model_reported,"effortReported":effort_reported,
                 "stage":"complete","result":if result.is_ok() {"success"} else {"failure"},
                 "code":result.err().map(|error| error.code),"elapsedMs":started.elapsed().as_millis()}),
         );
@@ -364,6 +369,11 @@ impl Work {
                     return Err(failure("AGY_CONVERSATION_MISMATCH"));
                 }
                 output.conversation = Some(id.into());
+                output.configured_model = super::super::models::executed(
+                    &frame["init"]["model"],
+                    &frame["init"]["reasoning_effort"],
+                    &Value::Null,
+                );
                 *initialized = true;
                 self.activity.progress();
             }
@@ -497,7 +507,10 @@ impl Work {
             let session = sessions.get_mut(&self.id).unwrap();
             session
                 .turns
-                .push_back(json!({"id":self.turn,"status":"inProgress","items":[item]}));
+                .push_back(super::CapturedTurn {
+                    state: json!({"id":self.turn,"status":"inProgress","items":[item]}),
+                    native_before: self.native_before,
+                });
             trim_turns(&mut session.turns);
         }
         self.emit(
@@ -546,6 +559,7 @@ impl Work {
         session.summary["status"] = json!("idle");
         session.summary["activeTurnId"] = Value::Null;
         session.summary["lastTurnId"] = json!(self.turn);
+        session.summary["executedModel"] = output.executed_model.unwrap_or(Value::Null);
         session.summary["lastTurnResult"] = json!(if status == "interrupted" {
             "cancelled"
         } else {
@@ -556,7 +570,7 @@ impl Work {
         let admitted = session
             .turns
             .back()
-            .is_some_and(|row| row["id"] == self.turn);
+            .is_some_and(|row| row.state["id"] == self.turn);
         if admitted {
             session.turns.pop_back();
         }
@@ -570,7 +584,10 @@ impl Work {
         );
         session
             .turns
-            .push_back(json!({"id":self.turn,"status":status,"items":items,"error":result.as_ref().err().map(|error|json!({"code":error.code,"message":error.code}))}));
+            .push_back(super::CapturedTurn {
+                state: json!({"id":self.turn,"status":status,"items":items,"error":result.as_ref().err().map(|error|json!({"code":error.code,"message":error.code}))}),
+                native_before: self.native_before,
+            });
         trim_turns(&mut session.turns);
         self.complete(
             pending.into_iter(),
@@ -701,7 +718,7 @@ impl Work {
     }
 }
 
-fn trim_turns(turns: &mut VecDeque<Value>) {
+fn trim_turns(turns: &mut VecDeque<super::CapturedTurn>) {
     if turns.len() > 12 {
         turns.pop_front();
     }
@@ -744,6 +761,12 @@ fn terminal(result: &Value, output: &mut Output, initialized: bool) -> Result<bo
         }
     }
     let response = string(result, "response")?;
+    output.executed_model = super::super::models::executed(
+        &result["model"],
+        &result["reasoning_effort"],
+        &Value::Null,
+    )
+    .or_else(|| output.configured_model.take());
     output.response.clear();
     append(&mut output.response, response)?;
     Ok(true)

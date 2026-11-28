@@ -669,6 +669,10 @@ impl Codex {
         thread["turns"] = page["turns"].clone();
         if args["digestProjection"] != true { restore_history_head(&mut thread, args); }
         let mut session = self.session(&thread);
+        if !args["cursor"].is_string() && args["digestProjection"] != true && session["lastTurnId"].is_string()
+            && session["lastTurnId"] == page["executedModel"]["turnId"] && session["lastTurnResult"] == "completed" {
+            session["executedModel"] = page["executedModel"]["selection"].clone();
+        }
         if let Some(head) = digest_head {session["lastTurnId"] = head["lastTurnId"].clone(); session["lastTurnResult"] = head["lastTurnResult"].clone();}
         apply_history_metadata(&mut session, metadata);
         session["writerLock"] = super::writer_lock::inspect(&self.config.home, id);

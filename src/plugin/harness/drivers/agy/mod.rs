@@ -5,6 +5,7 @@ mod activity;
 mod bindings;
 mod catalog;
 mod channel;
+mod history;
 mod models;
 mod process;
 mod quota;
@@ -34,12 +35,18 @@ use tokio_util::sync::CancellationToken;
 struct Session {
     summary: Value,
     conversation: Option<String>,
-    turns: VecDeque<Value>,
+    turns: VecDeque<CapturedTurn>,
     cancel: Option<CancellationToken>,
     selection: Option<Value>,
     context: Option<Value>,
     approval: Option<Arc<acp_approval::Approval>>,
     read_grants: BTreeMap<[u8; 32], u64>,
+}
+
+#[derive(Clone)]
+struct CapturedTurn {
+    state: Value,
+    native_before: Option<i64>,
 }
 
 type Sessions = Arc<Mutex<BTreeMap<String, Session>>>;
@@ -207,24 +214,53 @@ impl Agy {
         if name != "harness_session_read" {
             return Ok(json!({"session":session.summary}));
         }
-        let (offset, limit) = bounds(args)?;
-        if offset == 0 && session.turns.is_empty() && session.conversation.is_some() {
-            return Ok(json!({"session":session.summary,"turns":null,"nextCursor":null}));
+        if let Some(native) = &session.conversation {
+            if session.turns.is_empty() || history::is_native_cursor(args) {
+                return self.read_native_history(session.summary, native, args).await;
+            }
         }
+        self.read_captured_history(session, args).await
+    }
+
+    async fn read_captured_history(&self, session: Session, args: &Value) -> Result<Value, Error> {
+        let (offset, limit) = bounds(args)?;
         let end = (offset + limit).min(session.turns.len());
         if offset > end {
             return Err(Error::invalid());
         }
-        let turns = session
+        let mut turns = session
             .turns
             .iter()
             .rev()
             .skip(offset)
             .take(end - offset)
             .rev()
+            .map(|turn| turn.state.clone())
             .collect::<Vec<_>>();
+        let next = if end < session.turns.len() {
+            Some(end.to_string())
+        } else {
+            self.prepend_native_history(&session, &mut turns, limit).await?
+        };
         Ok(json!({"session":session.summary,"turns":turns,
-            "nextCursor":(end < session.turns.len()).then(|| end.to_string())}))
+            "nextCursor":next}))
+    }
+
+    async fn prepend_native_history(&self, session: &Session, turns: &mut Vec<Value>, limit: usize) -> Result<Option<String>, Error> {
+        let before = session.turns.front().and_then(|turn| turn.native_before).filter(|index| *index > 0);
+        let (Some(native), Some(before)) = (&session.conversation, before) else {
+            return Ok(None);
+        };
+        let cursor = history::encode_cursor(before);
+        if turns.len() == limit {
+            return Ok(Some(cursor));
+        }
+        let args = json!({"cursor":cursor,"limit":limit - turns.len()});
+        let older = self.read_native_history(session.summary.clone(), native, &args).await?;
+        if let Some(prefix) = older["turns"].as_array() {
+            turns.splice(..0, prefix.iter().cloned());
+        }
+        Ok(older["nextCursor"].as_str().map(str::to_owned))
     }
 
     async fn turn(&self, args: &Value, dispatched: &mut bool) -> Result<Value, Error> {
@@ -247,6 +283,7 @@ impl Agy {
         if let Some(runtime) = &self.runtime {
             runtime.begin(id, turn).await?;
         }
+        let native_before = self.native_history_boundary(id, conversation.as_deref()).await;
         let child = self.launch(
             id,
             turn,
@@ -264,6 +301,7 @@ impl Agy {
             turn: turn.into(),
             prompt,
             conversation,
+            native_before,
             selection,
             config: self.config.clone(),
             cancel,

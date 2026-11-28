@@ -2,6 +2,24 @@
 use crate::core::error::Error;
 use serde_json::{json, Value};
 
+pub fn executed(model: &Value, effort: &Value, provider: &Value) -> Option<Value> {
+    let model = reported(model)?;
+    let mut result = json!({"modelId":model});
+    for (key, value) in [("reasoningEffort", effort), ("providerId", provider)] {
+        if let Some(value) = reported(value) {
+            result[key] = json!(value);
+        }
+    }
+    Some(result)
+}
+
+fn reported(value: &Value) -> Option<&str> {
+    value.as_str().filter(|value| {
+        !value.is_empty() && value.len() <= 256
+            && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._:/@+-".contains(&byte))
+    })
+}
+
 pub fn model(id: &str, label: &str, efforts: Vec<Value>, default: Option<&str>) -> Value {
     let default = default.filter(|id| efforts.iter().any(|effort| effort["id"] == *id));
     json!({"id":id,"label":label,"reasoningEfforts":efforts,"defaultReasoningEffort":default})

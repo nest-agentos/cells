@@ -168,8 +168,15 @@ impl Claude {
             let items = self.live_items(id).await;
             json!({"session":session,"turns":[{"id":null,"items":items}],"nextCursor":null})
         };
-        if !args["cursor"].is_string() && args["digestProjection"] != true && args["includeUsage"] != false {
-            super::usage::attach(&mut session, self.usage(args).await);
+        if !args["cursor"].is_string() && args["digestProjection"] != true {
+            if let Some(model) = result.as_object_mut().and_then(|row| row.remove("executedModel")) {
+                if model.is_object() && !session["executedModel"].is_object() {
+                    session["executedModel"] = model;
+                }
+            }
+            if args["includeUsage"] != false { super::usage::attach(&mut session, self.usage(args).await); }
+        } else if let Some(row) = result.as_object_mut() {
+            row.remove("executedModel");
         }
         result["session"] = session;
         Ok(result)

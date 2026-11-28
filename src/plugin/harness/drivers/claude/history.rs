@@ -393,9 +393,13 @@ fn page(
     end: u64,
 ) -> Result<Value, Error> {
     let mut turns = Vec::new();
+    let mut executed_model = None;
     let (mut total, mut count, mut earliest) = (0, 0, end);
     for (at, record) in records.into_iter().rev() {
         authorize_record(config, runtime, entry, &record)?;
+        if executed_model.is_none() {
+            executed_model = super::protocol::executed_model(&record);
+        }
         let items = items(&record);
         if items.as_array().unwrap().is_empty() {
             earliest = at;
@@ -415,7 +419,8 @@ fn page(
     }
     turns.reverse();
     Ok(
-        json!({"session":entry.session,"turns":turns,"nextCursor":if earliest>0{json!(earliest.to_string())}else{Value::Null}}),
+        json!({"session":entry.session,"turns":turns,"executedModel":executed_model,
+            "nextCursor":if earliest>0{json!(earliest.to_string())}else{Value::Null}}),
     )
 }
 pub(super) fn authorize_record(

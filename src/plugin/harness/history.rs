@@ -266,8 +266,9 @@ fn entries(
     lines: Vec<(u64, &[u8])>,
     mut turn: Option<String>,
     summary: bool,
-) -> Vec<(u64, Option<Entry>)> {
+) -> (Vec<(u64, Option<Entry>)>, Option<(String, Value)>) {
     let mut entries = Vec::with_capacity(lines.len());
+    let mut executed_model = None;
     for (at, line) in lines {
         let record = match parse_record(line) {
             Ok(record) => record,
@@ -275,15 +276,21 @@ fn entries(
                 entries.push((at, Some(corrupt)));
                 // Lost context must not associate later messages with an earlier turn.
                 turn = None;
+                executed_model = None;
                 continue;
             }
         };
         if let Some(id) = context(&record) {
+            if record["type"] == "turn_context" {
+                let payload = &record["payload"];
+                executed_model = super::models::executed(&payload["model"], &payload["effort"], &Value::Null)
+                    .map(|model| (id.clone(), model));
+            }
             turn = Some(id);
         }
         entries.push((at, project_entry(&record, at, turn.as_deref(), summary)));
     }
-    entries
+    (entries, executed_model)
 }
 fn project_entry(record: &Value, at: u64, turn: Option<&str>, summary: bool) -> Option<Entry> {
     let item = record_item(record, at, turn).and_then(|entry| {
@@ -334,7 +341,7 @@ fn record_item(record: &Value, at: u64, turn: Option<&str>) -> Option<Value> {
     Some(entry)
 }
 fn page(bytes: &[u8], start: u64, turn: Option<String>, summary: bool) -> Result<Value, Error> {
-    let entries = entries(complete_lines(bytes, start)?, turn, summary);
+    let (entries, executed_model) = entries(complete_lines(bytes, start)?, turn, summary);
     let mut page = Page {
         items: Vec::new(),
         terminals: Vec::new(),
@@ -352,6 +359,9 @@ fn page(bytes: &[u8], start: u64, turn: Option<String>, summary: bool) -> Result
     let mut turns = vec![json!({"items":page.items})];
     turns.extend(page.terminals);
     let mut result = json!({"turns":turns,"nextCursor":if page.next > 0 {Some(page.next.to_string())} else {None}});
+    if let Some((turn, model)) = executed_model {
+        result["executedModel"] = json!({"turnId":turn,"selection":model});
+    }
     if page.recovery.skipped_records > 0 {
         result["recovery"] = serde_json::to_value(&page.recovery).map_err(|_| Error::internal())?;
     }
@@ -402,6 +412,18 @@ mod tests {
     use super::*;
     fn records(records: &[Value]) -> String {
         records.iter().map(|record| format!("{record}\n")).collect()
+    }
+    #[test]
+    fn projects_model_and_effort_with_native_turn_identity() {
+        let bytes = records(&[
+            json!({"type":"turn_context","payload":{"turn_id":"old","model":"old-model","effort":"low"}}),
+            json!({"type":"turn_context","payload":{"turn_id":"current","model":"gpt-example","effort":"high"}}),
+            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"current"}}),
+        ]);
+        let history = page(bytes.as_bytes(), 0, None, true).unwrap();
+        assert_eq!(history["executedModel"], json!({
+            "turnId":"current","selection":{"modelId":"gpt-example","reasoningEffort":"high"}
+        }));
     }
     #[test]
     fn damaged_records_preserve_valid_history_and_reset_turn_context() {
