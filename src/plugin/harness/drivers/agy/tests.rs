@@ -749,3 +749,211 @@ exit 2
     assert!(quota::worker_state_for_test(&config).0);
     agy.drain().await;
 }
+
+#[tokio::test]
+async fn metrics_selects_gemini_or_third_party_quota_by_session_model() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = profile(root.path());
+    config.agy_stream_json = false;
+    let usage_calls = root.path().join("usage-calls.txt");
+    let seq_file = root.path().join("session-seq.txt");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+if [ "$1" = "models" ]; then
+  printf 'gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n'
+  printf 'claude-opus-5-5-high\tClaude Opus 5.5 (High)\n'
+  exit 0
+fi
+if [ "$1" = "-p" ] && [ "$2" = "/usage" ]; then
+  printf 'x\n' >> "{usage_calls}"
+  printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups":[{{"name":"Gemini Models","buckets":[{{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.56,"reset_time":"2026-12-04T04:24:32Z"}},{{"id":"gemini-5h","window":"5h","remaining_fraction":0.91,"reset_time":"2026-11-28T17:39:56Z"}}]}},{{"name":"Claude and GPT models","buckets":[{{"id":"3p-weekly","window":"weekly","remaining_fraction":0.50,"reset_time":"2026-12-04T05:43:00Z"}},{{"id":"3p-5h","window":"5h","remaining_fraction":1.0,"reset_time":"1970-01-01T00:00:00Z"}}]}}]}}}}}}'
+  exit 0
+fi
+[ "$1" = "acp" ]
+printf '1\n' >> "{seq_file}"
+n=$(wc -l < "{seq_file}" | tr -d ' ')
+session="12345678-1234-4234-8234-12345678900$n"
+model="gemini-4-hydrogen"
+effort="high"
+config_json() {{
+  printf '[{{"id":"model","currentValue":"%s"}},{{"id":"thought_level","currentValue":"%s"}}]' "$model" "$effort"
+}}
+reply() {{ printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}\n' "$id" "$1"; }}
+while IFS= read -r frame; do
+  id=$(printf %s "$frame" | sed -n 's/.*"id":\([0-9]*\),.*/\1/p')
+  case "$frame" in
+    *'"method":"initialize"'*) reply '{{"protocolVersion":1}}' ;;
+    *'"method":"session/new"'*) reply "{{\"sessionId\":\"$session\",\"configOptions\":$(config_json)}}" ;;
+    *'"method":"session/set_config_option"'*)
+      case "$frame" in
+        *'"configId":"model"'*)
+          model=$(printf %s "$frame" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p') ;;
+        *'"configId":"thought_level"'*)
+          effort=$(printf %s "$frame" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p') ;;
+      esac
+      reply "{{\"configOptions\":$(config_json)}}" ;;
+    *'"method":"session/prompt"'*)
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"ok"}}}}}}}}\n' "$session"
+      reply '{{"stopReason":"end_turn"}}' ;;
+    *'"method":"session/close"'*) reply '{{}}' ;;
+    *) exit 2 ;;
+  esac
+done
+"#,
+        usage_calls = usage_calls.display(),
+        seq_file = seq_file.display(),
+    );
+    std::fs::write(&config.command, script).unwrap();
+    let agy = Agy::new(config, None);
+
+    let s1 = agy
+        .execute("harness_create", &json!({"workspaceId":"project","requestId":"c1"}))
+        .await
+        .unwrap()["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let s2 = agy
+        .execute("harness_create", &json!({"workspaceId":"project","requestId":"c2"}))
+        .await
+        .unwrap()["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let s3 = agy
+        .execute("harness_create", &json!({"workspaceId":"project","requestId":"c3"}))
+        .await
+        .unwrap()["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    agy.execute(
+        "harness_turn",
+        &json!({"sessionId":s1,"requestId":"t1","prompt":"hi","selection":{"modelId":"gemini-4-hydrogen","reasoningEffort":"high"}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(settled(&agy, &json!(s1), "t1").await["session"]["lastTurnResult"], "completed");
+
+    agy.execute(
+        "harness_turn",
+        &json!({"sessionId":s2,"requestId":"t2","prompt":"hi","selection":{"modelId":"claude-opus-5-5","reasoningEffort":"high"}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(settled(&agy, &json!(s2), "t2").await["session"]["lastTurnResult"], "completed");
+
+    let m1 = agy.read("harness_session_metrics", json!({"sessionId": s1})).await.unwrap();
+    let ids1: Vec<_> = m1["metrics"]["quota"]["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids1, vec!["gemini-weekly", "gemini-5h"]);
+
+    let m2 = agy.read("harness_session_metrics", json!({"sessionId": s2})).await.unwrap();
+    let ids2: Vec<_> = m2["metrics"]["quota"]["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids2, vec!["3p-weekly", "3p-5h"]);
+
+    let m3 = agy.read("harness_session_metrics", json!({"sessionId": s3})).await.unwrap();
+    assert!(m3["metrics"]["quota"].is_null());
+
+    assert_eq!(
+        std::fs::read_to_string(&usage_calls).unwrap().lines().count(),
+        1
+    );
+    agy.drain().await;
+}
+
+#[tokio::test]
+async fn acp_discovers_and_dispatches_native_slash_commands() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = profile(root.path());
+    config.agy_stream_json = false;
+    let prompts_file = root.path().join("prompts.txt");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+[ "$1" = "acp" ]
+session=12345678-1234-4234-8234-123456789abc
+reply() {{ printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}\n' "$id" "$1"; }}
+while IFS= read -r frame; do
+  id=$(printf %s "$frame" | sed -n 's/.*"id":\([0-9]*\),.*/\1/p')
+  case "$frame" in
+    *'"method":"initialize"'*) reply '{{"protocolVersion":1}}' ;;
+    *'"method":"session/new"'*) reply "{{\"sessionId\":\"$session\",\"configOptions\":[]}}" ;;
+    *'"method":"session/resume"'*) reply "{{\"sessionId\":\"$session\",\"configOptions\":[]}}" ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' "$frame" >> "{prompts_file}"
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"available_commands_update","availableCommands":[{{"name":"compact","description":"Compact context","input":{{"hint":"focus"}}}},{{"name":"clear","description":"Clear screen"}},{{"name":"usage","description":"Show usage"}}]}}}}}}\n' "$session"
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"done"}}}}}}}}\n' "$session"
+      reply '{{"stopReason":"end_turn"}}' ;;
+    *'"method":"session/close"'*) reply '{{}}' ;;
+    *) exit 2 ;;
+  esac
+done
+"#,
+        prompts_file = prompts_file.display(),
+    );
+    std::fs::write(&config.command, script).unwrap();
+    let agy = Agy::new(config, None);
+
+    let id = agy
+        .execute("harness_create", &json!({"workspaceId":"project","requestId":"create"}))
+        .await
+        .unwrap()["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    agy.execute("harness_turn", &json!({"sessionId":id,"requestId":"t1","prompt":"hello"}))
+        .await
+        .unwrap();
+    assert_eq!(settled(&agy, &json!(id), "t1").await["session"]["lastTurnResult"], "completed");
+
+    let catalog = agy.read("harness_commands", json!({"sessionId": id})).await.unwrap();
+    let commands = catalog["commands"].as_array().unwrap();
+    let names: Vec<_> = commands.iter().map(|c| c["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"compact"));
+    assert!(names.contains(&"permissions"));
+    assert!(names.contains(&"permissions:reset"));
+    assert!(names.contains(&"status"));
+    assert!(names.contains(&"session:status"));
+    assert!(!names.contains(&"clear"));
+    assert!(!names.contains(&"usage"));
+    let compact = commands.iter().find(|c| c["name"] == "compact").unwrap();
+    assert_eq!(compact["argumentHint"], "focus");
+    assert_eq!(compact["kind"], "prompt");
+
+    let status = agy
+        .read("harness_query", json!({"sessionId":id,"command":"status","requestId":"q1"}))
+        .await
+        .unwrap();
+    assert_eq!(status["status"], "completed");
+    assert_eq!(status["commandId"], "q1");
+
+    agy.execute(
+        "harness_command",
+        &json!({"sessionId":id,"command":"compact","arguments":"recent","requestId":"t2"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(settled(&agy, &json!(id), "t2").await["session"]["lastTurnResult"], "completed");
+    let prompts = std::fs::read_to_string(&prompts_file).unwrap();
+    assert!(prompts.contains("/compact recent"));
+
+    assert!(agy
+        .execute("harness_command", &json!({"sessionId":id,"command":"unknown","requestId":"t3"}))
+        .await
+        .is_err());
+
+    agy.drain().await;
+}

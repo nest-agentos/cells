@@ -38,6 +38,7 @@ struct Session {
     turns: VecDeque<CapturedTurn>,
     cancel: Option<CancellationToken>,
     selection: Option<Value>,
+    active_selection: Option<Value>,
     context: Option<Value>,
     approval: Option<Arc<acp_approval::Approval>>,
     read_grants: BTreeMap<[u8; 32], u64>,
@@ -57,6 +58,7 @@ pub struct Agy {
     sessions: Sessions,
     models: tokio::sync::Mutex<models::Catalog>,
     events: Arc<Mutex<Events>>,
+    commands: Arc<Mutex<Vec<Value>>>,
     admission: tokio::sync::Mutex<()>,
     stop: CancellationToken,
     tasks: tokio_util::task::TaskTracker,
@@ -76,6 +78,7 @@ impl Agy {
             config,
             runtime,
             events: Arc::new(Mutex::new(events)),
+            commands: Arc::default(),
             sessions: Arc::default(),
             models: Default::default(),
             admission: Default::default(),
@@ -116,6 +119,7 @@ impl Agy {
             turns: VecDeque::new(),
             cancel: None,
             selection: None,
+            active_selection: None,
             context: None,
             approval: None,
             read_grants: Default::default(),
@@ -180,10 +184,33 @@ impl Agy {
             turns: VecDeque::new(),
             cancel: None,
             selection: None,
+            active_selection: None,
             context: None,
             approval: None,
             read_grants: Default::default(),
         })
+    }
+
+    async fn session_model(&self, session: &Session) -> Option<String> {
+        if let Some(model) = session
+            .active_selection
+            .as_ref()
+            .or(session.selection.as_ref())
+            .and_then(|selection| selection["modelId"].as_str())
+        {
+            return Some(model.to_owned());
+        }
+        if let Some(model) = session.summary["executedModel"]["modelId"].as_str() {
+            return Some(model.to_owned());
+        }
+        if let Some(native) = &session.conversation {
+            if let Some(model) = self.read_native_model(native).await {
+                if let Some(id) = model["modelId"].as_str() {
+                    return Some(id.to_owned());
+                }
+            }
+        }
+        None
     }
 
     async fn metrics(&self, args: &Value) -> Result<Value, Error> {
@@ -191,10 +218,11 @@ impl Agy {
         let id = string(args, "sessionId")?;
         let session = self.find_session(id).await?;
         let mut metrics = super::metrics::empty();
-        if let Some(context) = session.context {
+        if let Some(context) = session.context.clone() {
             metrics["contextWindow"] = context;
         }
-        let quota = self.read_quota().await;
+        let model_id = self.session_model(&session).await;
+        let quota = self.read_quota(model_id.as_deref()).await;
         if let Some(value) = quota.quota {
             metrics["quota"] = value;
             if let Some(observed_at) = quota.observed_at {
@@ -294,7 +322,7 @@ impl Agy {
         )?;
         *dispatched = true;
         let cancel = self.stop.child_token();
-        self.start_turn(id, turn, &prompt, cancel.clone(), target);
+        self.start_turn(id, turn, &prompt, selection.clone(), cancel.clone(), target);
         let (accepted, receipt) = tokio::sync::oneshot::channel();
         let work = process::Work {
             id: id.into(),
@@ -311,6 +339,7 @@ impl Agy {
             runtime: self.runtime.clone(),
             sessions: self.sessions.clone(),
             events: self.events.clone(),
+            commands: self.commands.clone(),
             accepted: Some(accepted),
             prompt_dispatched: false,
             activity: activity::TurnActivity::new(),
@@ -397,6 +426,7 @@ impl Agy {
         id: &str,
         turn: &str,
         prompt: &str,
+        selection: Option<Value>,
         cancel: CancellationToken,
         target: Session,
     ) {
@@ -407,6 +437,7 @@ impl Agy {
         session.summary["owned"] = json!(true);
         session.summary["interruptible"] = json!(true);
         session.summary["activeTurnId"] = json!(turn);
+        session.active_selection = selection;
         if session.summary["title"] == "" {
             session.summary["title"] = json!(prompt
                 .lines()
@@ -466,19 +497,54 @@ impl Agy {
         Ok(json!({}))
     }
 
-    fn approval_commands() -> Value {
+    fn command_catalog(&self) -> Value {
         use super::{approval_policy, commands};
-        json!({"commands":commands::normalize(&json!([
-            commands::query("permissions", "Read Cells approval policy"),
-            approval_policy::reset_command(),
-        ]))})
+        const RESERVED: &[&str] = &[
+            "clear",
+            "reset",
+            "new",
+            "resume",
+            "fork",
+            "exit",
+            "quit",
+            "usage",
+            "model",
+            "models",
+            "permissions",
+            "permissions:reset",
+            "status",
+            "session:status",
+        ];
+        let mut rows = self
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|row| !RESERVED.contains(&row["name"].as_str().unwrap_or("")))
+            .cloned()
+            .collect::<Vec<_>>();
+        rows.truncate(252);
+        rows.push(commands::query("permissions", "Read Cells approval policy"));
+        rows.push(approval_policy::reset_command());
+        json!({"commands": commands::with_status(json!(rows))})
     }
 
-    async fn approval_query(&self, args: &Value) -> Result<Value, Error> {
+    async fn read_commands(&self, args: &Value) -> Result<Value, Error> {
+        if let Some(id) = args["sessionId"].as_str() {
+            self.find_session(id).await?;
+        }
+        Ok(self.command_catalog())
+    }
+
+    async fn query_command(&self, args: &Value) -> Result<Value, Error> {
         use super::{approval_policy, commands};
-        commands::verify_query(args, &Self::approval_commands())?;
+        let catalog = self.command_catalog();
+        let name = commands::verify_query(args, &catalog)?;
         let id = string(args, "sessionId")?;
-        self.find_session(id).await?;
+        let session = self.find_session(id).await?;
+        if matches!(name, "status" | "session:status") {
+            return commands::status(args, &session.summary);
+        }
         let mut status = approval_policy::status(
             &self.events.lock().unwrap(),
             approval_policy::Driver::Agy,
@@ -488,12 +554,24 @@ impl Agy {
         commands::result(args, status)
     }
 
-    async fn approval_reset(&self, args: &Value) -> Result<Value, Error> {
+    async fn execute_command(&self, args: &Value, dispatched: &mut bool) -> Result<Value, Error> {
         use super::{approval_policy, commands};
-        if args["command"] != "permissions:reset" {
-            return Err(Error::unsupported());
+        let name = string(args, "command")?;
+        let catalog = self.command_catalog();
+        let descriptor = catalog["commands"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["name"] == name))
+            .ok_or_else(Error::unsupported)?;
+        commands::verify(args, descriptor)?;
+        if descriptor["execution"] == "query" {
+            return self.query_command(args).await;
         }
-        commands::verify(args, &Self::approval_commands()["commands"][1])?;
+        if name != "permissions:reset" {
+            let input = commands::arguments(args)?;
+            let mut turn = args.clone();
+            turn["prompt"] = json!(format!("/{name} {input}").trim_end());
+            return self.turn(&turn, dispatched).await;
+        }
         let id = string(args, "sessionId")?;
         self.find_session(id).await?;
         if self
@@ -525,7 +603,9 @@ impl Agy {
             "harness_turn" => self.turn(args, dispatched).await,
             "harness_interrupt" => self.interrupt(args),
             "harness_respond" if !self.config.agy_stream_json => self.respond(args),
-            "harness_command" if !self.config.agy_stream_json => self.approval_reset(args).await,
+            "harness_command" if !self.config.agy_stream_json => {
+                self.execute_command(args, dispatched).await
+            }
             _ => Err(Error::unsupported()),
         }
     }
@@ -578,13 +658,8 @@ impl HarnessDriver for Agy {
                 "harness_session_metrics" if !self.config.agy_stream_json => {
                     self.metrics(&args).await
                 }
-                "harness_commands" if !self.config.agy_stream_json => {
-                    if let Some(id) = args["sessionId"].as_str() {
-                        self.find_session(id).await?;
-                    }
-                    Ok(Self::approval_commands())
-                }
-                "harness_query" if !self.config.agy_stream_json => self.approval_query(&args).await,
+                "harness_commands" if !self.config.agy_stream_json => self.read_commands(&args).await,
+                "harness_query" if !self.config.agy_stream_json => self.query_command(&args).await,
                 "harness_models" => self.read_models(&args).await,
                 _ => Err(Error::unsupported()),
             }

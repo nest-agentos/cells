@@ -184,6 +184,7 @@ pub(super) struct Work {
     pub runtime: Option<Arc<ProjectRuntime>>,
     pub sessions: Sessions,
     pub events: Arc<Mutex<Events>>,
+    pub commands: Arc<Mutex<Vec<Value>>>,
     pub accepted: Option<tokio::sync::oneshot::Sender<Result<(), (Error, bool)>>>,
     pub prompt_dispatched: bool,
     pub(super) activity: super::activity::TurnActivity,
@@ -567,6 +568,7 @@ impl Work {
         });
         session.summary["updatedAt"] = json!(now());
         session.cancel = None;
+        session.active_selection = None;
         let admitted = session
             .turns
             .back()
@@ -605,6 +607,7 @@ impl Work {
             session.summary["status"] = json!("disconnected");
             session.summary["owned"] = json!(false);
             session.summary["interruptible"] = json!(false);
+            session.active_selection = None;
         }
         self.emit(
             "harness/disconnected",
@@ -693,6 +696,33 @@ impl Work {
             "serverRequest/resolved",
             json!({"requestId":id,"threadId":self.id}),
         );
+    }
+
+    pub(super) fn update_commands(&self, raw: &Value) {
+        let Some(entries) = raw.as_array() else {
+            return;
+        };
+        let rows = entries
+            .iter()
+            .filter_map(|entry| {
+                let name = entry.as_str().or(entry["name"].as_str())?.trim_start_matches('/');
+                if name.is_empty() {
+                    return None;
+                }
+                let hint = entry["input"]["hint"]
+                    .as_str()
+                    .or_else(|| entry["argumentHint"].as_str())
+                    .unwrap_or("");
+                Some(json!({
+                    "name": name,
+                    "description": entry["description"].as_str().unwrap_or(""),
+                    "argumentHint": hint,
+                    "kind": "prompt",
+                    "execution": "serial",
+                }))
+            })
+            .collect::<Vec<_>>();
+        *self.commands.lock().unwrap() = rows;
     }
 
     pub(super) fn admit(&mut self, result: Result<(), Error>) {

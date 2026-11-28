@@ -96,50 +96,102 @@ fn agy_reset_ms(reset_time: Option<&str>) -> Option<u64> {
         .timestamp_millis();
     (ms > 0 && ms <= 8_640_000_000_000_000).then_some(ms as u64)
 }
-pub(super) fn agy_quota(raw: &Value) -> Option<Value> {
-    let groups = raw["command"]["data"]["groups"].as_array()?;
+#[derive(Clone, Debug)]
+pub(super) struct AgyQuota {
+    gemini: Option<Value>,
+    third_party: Option<Value>,
+}
+
+impl AgyQuota {
+    pub(super) fn select(&self, model_id: Option<&str>) -> Option<Value> {
+        match model_id {
+            Some(id) if is_gemini_model(id) => self.gemini.clone(),
+            Some(_) => self.third_party.clone(),
+            None => match (&self.gemini, &self.third_party) {
+                (Some(gemini), None) => Some(gemini.clone()),
+                (None, Some(third_party)) => Some(third_party.clone()),
+                _ => None,
+            },
+        }
+    }
+}
+
+fn is_gemini_model(model_id: &str) -> bool {
+    model_id.to_ascii_lowercase().contains("gemini")
+}
+
+fn agy_group_windows(buckets: &[Value], limit: usize) -> Vec<Value> {
     let mut windows = Vec::new();
+    for bucket in buckets {
+        let Some(id) = bucket["id"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
+        else {
+            continue;
+        };
+        let Some(remaining) = bucket["remaining_fraction"]
+            .as_f64()
+            .filter(|n| n.is_finite() && *n >= 0.0 && *n <= 1.0)
+        else {
+            continue;
+        };
+        let used = ((1.0 - remaining) * 100.0).clamp(0.0, 100.0);
+        let status = if remaining <= 0.0 {
+            "rejected"
+        } else if remaining <= 0.1 {
+            "allowed_warning"
+        } else {
+            "allowed"
+        };
+        windows.push(json!({
+            "id": id,
+            "usedPercent": used,
+            "status": status,
+            "windowMinutes": agy_window_minutes(bucket["window"].as_str()),
+            "resetsAt": agy_reset_ms(bucket["reset_time"].as_str()),
+        }));
+        if windows.len() >= limit {
+            break;
+        }
+    }
+    windows
+}
+
+pub(super) fn agy_quota(raw: &Value) -> Option<AgyQuota> {
+    let groups = raw["command"]["data"]["groups"].as_array()?;
+    let mut gemini_windows = Vec::new();
+    let mut third_party_windows = Vec::new();
     for group in groups {
         let Some(buckets) = group["buckets"].as_array() else {
             continue;
         };
-        for bucket in buckets {
-            let Some(id) = bucket["id"]
-                .as_str()
-                .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
-            else {
-                continue;
-            };
-            let Some(remaining) = bucket["remaining_fraction"]
-                .as_f64()
-                .filter(|n| n.is_finite() && *n >= 0.0 && *n <= 1.0)
-            else {
-                continue;
-            };
-            let used = ((1.0 - remaining) * 100.0).clamp(0.0, 100.0);
-            let status = if remaining <= 0.0 {
-                "rejected"
-            } else if remaining <= 0.1 {
-                "allowed_warning"
-            } else {
-                "allowed"
-            };
-            windows.push(json!({
-                "id": id,
-                "usedPercent": used,
-                "status": status,
-                "windowMinutes": agy_window_minutes(bucket["window"].as_str()),
-                "resetsAt": agy_reset_ms(bucket["reset_time"].as_str()),
-            }));
-            if windows.len() >= 64 {
-                break;
-            }
+        let is_gemini_group = group["name"]
+            .as_str()
+            .is_some_and(|name| name.to_ascii_lowercase().contains("gemini"))
+            || buckets.iter().any(|bucket| {
+                bucket["id"]
+                    .as_str()
+                    .is_some_and(|id| id.to_ascii_lowercase().starts_with("gemini"))
+            });
+        let target = if is_gemini_group {
+            &mut gemini_windows
+        } else {
+            &mut third_party_windows
+        };
+        if target.len() >= 64 {
+            continue;
         }
-        if windows.len() >= 64 {
-            break;
-        }
+        let remaining = 64 - target.len();
+        target.extend(agy_group_windows(buckets, remaining));
     }
-    (!windows.is_empty()).then_some(json!({"windows": windows}))
+    if gemini_windows.is_empty() && third_party_windows.is_empty() {
+        return None;
+    }
+    Some(AgyQuota {
+        gemini: (!gemini_windows.is_empty()).then(|| json!({"windows": gemini_windows})),
+        third_party: (!third_party_windows.is_empty())
+            .then(|| json!({"windows": third_party_windows})),
+    })
 }
 pub(super) fn cost(raw: &Value) -> Option<Value> {
     raw.as_f64()
@@ -202,7 +254,8 @@ mod tests {
                 }
             }
         });
-        let quota = agy_quota(&raw).unwrap();
+        let parsed = agy_quota(&raw).unwrap();
+        let quota = parsed.select(Some("gemini-4-hydrogen")).unwrap();
         assert!(!quota.to_string().contains("internal account note"));
         let windows = quota["windows"].as_array().unwrap();
         assert_eq!(windows.len(), 3);
@@ -215,6 +268,62 @@ mod tests {
         assert_eq!(windows[1]["status"], "allowed_warning");
         assert!(windows[1]["resetsAt"].is_null());
         assert_eq!(windows[2]["status"], "rejected");
+        assert_eq!(parsed.select(None).unwrap(), quota);
+        assert!(parsed.select(Some("claude-opus-5-5")).is_none());
+    }
+
+    #[test]
+    fn agy_quota_selects_gemini_or_third_party_group_by_model() {
+        let raw = json!({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.56, "reset_time": "2026-12-04T04:24:32Z"},
+                                {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.91, "reset_time": "2026-11-28T17:39:56Z"}
+                            ]
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.50, "reset_time": "2026-12-04T05:43:00Z"},
+                                {"id": "3p-5h", "window": "5h", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"}
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+        let parsed = agy_quota(&raw).unwrap();
+        let gemini = parsed.select(Some("gemini-4-hydrogen")).unwrap();
+        let gemini_ids: Vec<_> = gemini["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(gemini_ids, vec!["gemini-weekly", "gemini-5h"]);
+
+        let orchestrator = parsed.select(Some("gemini-pro-orchestrator-neon")).unwrap();
+        assert_eq!(orchestrator, gemini);
+
+        let claude = parsed.select(Some("claude-opus-5-5")).unwrap();
+        let claude_ids: Vec<_> = claude["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(claude_ids, vec!["3p-weekly", "3p-5h"]);
+
+        let gpt = parsed.select(Some("gpt-oss-120b")).unwrap();
+        assert_eq!(gpt, claude);
+
+        assert!(parsed.select(None).is_none());
     }
 }
 

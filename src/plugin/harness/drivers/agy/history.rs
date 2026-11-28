@@ -57,6 +57,16 @@ impl Agy {
         self.check()?;
         result
     }
+    pub(super) async fn read_native_model(&self, native: &str) -> Option<Value> {
+        let native = super::process::conversation_id(&json!(native))
+            .ok()?
+            .to_owned();
+        let config = self.config.clone();
+        tokio::task::spawn_blocking(move || read_native_model_sync(&config, &native))
+            .await
+            .ok()
+            .flatten()
+    }
 }
 
 pub(super) fn is_native_cursor(args: &Value) -> bool {
@@ -181,6 +191,20 @@ fn latest_model(db: &Connection) -> Result<Option<Value>, Error> {
     };
     let model = text(chat, 19)?;
     Ok(models::executed(&json!(model), &Value::Null, &Value::Null))
+}
+
+fn read_native_model_sync(config: &ProfileConfig, native: &str) -> Option<Value> {
+    let db = open(config, native).ok()??;
+    let transaction = db.unchecked_transaction().ok()?;
+    let identity: String = transaction
+        .query_row("SELECT cascade_id FROM trajectory_meta", [], |row| {
+            row.get(0)
+        })
+        .ok()?;
+    if identity != native {
+        return None;
+    }
+    read_model(&transaction, native)
 }
 
 fn read_model(db: &Connection, id: &str) -> Option<Value> {

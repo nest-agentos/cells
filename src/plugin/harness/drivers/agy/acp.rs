@@ -304,6 +304,7 @@ fn update(
         Some("plan") if update["entries"].is_array() => work.activity.progress(),
         Some("usage_update") => work.context(&update["used"], &update["size"]),
         Some("config_option_update") => output.configured_model = reported_model(update),
+        Some("available_commands_update") => work.update_commands(&update["availableCommands"]),
         _ => (),
     }
     Ok(())

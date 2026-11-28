@@ -23,7 +23,7 @@ static GLOBAL_QUOTA_SLOTS: Semaphore = Semaphore::const_new(2);
 
 #[derive(Default)]
 struct QuotaState {
-    quota: Option<(Value, i64, Instant)>,
+    quota: Option<(super::super::metrics::AgyQuota, i64, Instant)>,
     last_failure: Option<(String, Instant)>,
     active_turns: usize,
     last_activity: Option<Instant>,
@@ -89,7 +89,7 @@ pub(super) fn begin_turn(config: &ProfileConfig, stop: &CancellationToken) -> Tu
 }
 
 impl Agy {
-    pub(super) async fn read_quota(&self) -> QuotaOutcome {
+    pub(super) async fn read_quota(&self, model_id: Option<&str>) -> QuotaOutcome {
         let slot = identity_slot(&self.config);
         let should_wait_initial = {
             let mut guard = slot.state.lock().unwrap();
@@ -98,15 +98,15 @@ impl Agy {
         };
         ensure_worker(&slot, &self.config, &self.stop);
         if should_wait_initial {
-            if let Some(outcome) = failure_cooldown_outcome(&slot) {
+            if let Some(outcome) = failure_cooldown_outcome(&slot, model_id) {
                 return outcome;
             }
-            return refresh_once(&slot, &self.config, &self.stop).await;
+            return refresh_once(&slot, &self.config, &self.stop, model_id).await;
         }
         if needs_refresh(&slot) {
             slot.wake.notify_one();
         }
-        cached_outcome(&slot)
+        cached_outcome(&slot, model_id)
     }
 }
 
@@ -131,8 +131,8 @@ async fn run_worker(slot: Arc<IdentityQuota>, config: ProfileConfig, stop: Cance
             slot.state.lock().unwrap().worker_running = false;
             return;
         }
-        if needs_refresh(&slot) && failure_cooldown_outcome(&slot).is_none() {
-            let _ = refresh_once(&slot, &config, &stop).await;
+        if needs_refresh(&slot) && failure_cooldown_outcome(&slot, None).is_none() {
+            let _ = refresh_once(&slot, &config, &stop, None).await;
         }
         tokio::select! {
             _ = stop.cancelled() => {
@@ -161,17 +161,17 @@ fn needs_refresh(slot: &IdentityQuota) -> bool {
     }
 }
 
-fn failure_cooldown_outcome(slot: &IdentityQuota) -> Option<QuotaOutcome> {
+fn failure_cooldown_outcome(slot: &IdentityQuota, model_id: Option<&str>) -> Option<QuotaOutcome> {
     let guard = slot.state.lock().unwrap();
     let (code, failed_at) = guard.last_failure.as_ref()?;
     (failed_at.elapsed() < QUOTA_FAILURE_COOLDOWN).then(|| QuotaOutcome {
-        quota: guard.quota.as_ref().map(|(q, _, _)| q.clone()),
+        quota: guard.quota.as_ref().and_then(|(q, _, _)| q.select(model_id)),
         observed_at: guard.quota.as_ref().map(|(_, t, _)| *t),
         error: Some(code.clone()),
     })
 }
 
-fn cached_outcome(slot: &IdentityQuota) -> QuotaOutcome {
+fn cached_outcome(slot: &IdentityQuota, model_id: Option<&str>) -> QuotaOutcome {
     let guard = slot.state.lock().unwrap();
     let error = guard
         .last_failure
@@ -179,7 +179,7 @@ fn cached_outcome(slot: &IdentityQuota) -> QuotaOutcome {
         .filter(|(_, at)| at.elapsed() < QUOTA_FAILURE_COOLDOWN)
         .map(|(code, _)| code.clone());
     QuotaOutcome {
-        quota: guard.quota.as_ref().map(|(q, _, _)| q.clone()),
+        quota: guard.quota.as_ref().and_then(|(q, _, _)| q.select(model_id)),
         observed_at: guard.quota.as_ref().map(|(_, t, _)| *t),
         error,
     }
@@ -189,17 +189,18 @@ async fn refresh_once(
     slot: &IdentityQuota,
     config: &ProfileConfig,
     stop: &CancellationToken,
+    model_id: Option<&str>,
 ) -> QuotaOutcome {
     // Coalesce concurrent `/usage` queries sharing the same AGY home/login identity.
     let _guard = slot.flight.lock().await;
     if !needs_refresh(slot) {
-        return cached_outcome(slot);
+        return cached_outcome(slot, model_id);
     }
-    if let Some(outcome) = failure_cooldown_outcome(slot) {
+    if let Some(outcome) = failure_cooldown_outcome(slot, model_id) {
         return outcome;
     }
     let Ok(_permit) = GLOBAL_QUOTA_SLOTS.try_acquire() else {
-        return previous_outcome(slot, Some("AGY_QUOTA_RATE_LIMITED".into()));
+        return previous_outcome(slot, Some("AGY_QUOTA_RATE_LIMITED".into()), model_id);
     };
     let started = Instant::now();
     let result = fetch_quota(config, stop).await;
@@ -207,11 +208,12 @@ async fn refresh_once(
     match result {
         Ok(quota) => {
             let observed_at = now();
+            let selected = quota.select(model_id);
             let mut guard = slot.state.lock().unwrap();
-            guard.quota = Some((quota.clone(), observed_at, Instant::now()));
+            guard.quota = Some((quota, observed_at, Instant::now()));
             guard.last_failure = None;
             QuotaOutcome {
-                quota: Some(quota),
+                quota: selected,
                 observed_at: Some(observed_at),
                 error: None,
             }
@@ -219,16 +221,23 @@ async fn refresh_once(
         Err(error) => {
             let code = error.code.to_string();
             slot.state.lock().unwrap().last_failure = Some((code.clone(), Instant::now()));
-            previous_outcome(slot, Some(code))
+            previous_outcome(slot, Some(code), model_id)
         }
     }
 }
 
-fn previous_outcome(slot: &IdentityQuota, error: Option<String>) -> QuotaOutcome {
+fn previous_outcome(
+    slot: &IdentityQuota,
+    error: Option<String>,
+    model_id: Option<&str>,
+) -> QuotaOutcome {
     let guard = slot.state.lock().unwrap();
-    let previous = guard.quota.as_ref().map(|(q, t, _)| (q.clone(), *t));
+    let previous = guard
+        .quota
+        .as_ref()
+        .map(|(q, t, _)| (q.select(model_id), *t));
     QuotaOutcome {
-        quota: previous.as_ref().map(|(q, _)| q.clone()),
+        quota: previous.as_ref().and_then(|(q, _)| q.clone()),
         observed_at: previous.map(|(_, t)| t),
         error,
     }
@@ -251,7 +260,10 @@ pub(super) fn worker_state_for_test(config: &ProfileConfig) -> (bool, usize) {
     (guard.worker_running, guard.active_turns)
 }
 
-async fn fetch_quota(config: &ProfileConfig, stop: &CancellationToken) -> Result<Value, Error> {
+async fn fetch_quota(
+    config: &ProfileConfig,
+    stop: &CancellationToken,
+) -> Result<super::super::metrics::AgyQuota, Error> {
     let mut command = Command::new(&config.command);
     process::environment(&mut command, config, false);
     let mut child = command
@@ -280,7 +292,7 @@ async fn fetch_quota(config: &ProfileConfig, stop: &CancellationToken) -> Result
     result
 }
 
-async fn read_quota_output(child: &mut Child) -> Result<Value, Error> {
+async fn read_quota_output(child: &mut Child) -> Result<super::super::metrics::AgyQuota, Error> {
     let stdout = child.stdout.take().ok_or_else(Error::internal)?;
     let stderr = child.stderr.take().ok_or_else(Error::internal)?;
     let mut bytes = Vec::new();
