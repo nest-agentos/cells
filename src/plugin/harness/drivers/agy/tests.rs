@@ -193,6 +193,14 @@ async fn agy_profile_streams_resumes_and_interrupts() {
     }
     let args = json!({"sessionId":id,"requestId":"long-turn","prompt":"long-turn"});
     driver.execute("harness_turn", &args).await.unwrap();
+    let active = driver
+        .read("harness_session_read", json!({"sessionId":id}))
+        .await
+        .unwrap();
+    let input = active["turns"].as_array().unwrap().last().unwrap();
+    assert_eq!(input["id"], "long-turn");
+    assert_eq!(input["status"], "inProgress");
+    assert_eq!(input["items"][0]["content"][0]["text"], "long-turn");
     driver
         .execute(
             "harness_interrupt",

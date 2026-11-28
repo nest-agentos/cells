@@ -1,6 +1,7 @@
 //! Google Antigravity's headless protocol and native catalogs.
 mod bindings;
 mod catalog;
+mod channel;
 mod models;
 mod process;
 #[cfg(test)]
@@ -201,10 +202,23 @@ impl Agy {
         let cwd = string(&target.summary, "cwd")?;
         let conversation = target.conversation.clone();
         let permit = process::slot()?;
+        let channel = self
+            .runtime
+            .as_deref()
+            .map(|runtime| channel::ChannelHome::prepare(&self.config, runtime, cwd, id))
+            .transpose()?
+            .flatten();
         if let Some(runtime) = &self.runtime {
             runtime.begin(id, turn).await?;
         }
-        let child = self.launch(id, turn, selection.as_ref(), cwd, conversation.as_deref())?;
+        let child = self.launch(
+            id,
+            turn,
+            selection.as_ref(),
+            cwd,
+            conversation.as_deref(),
+            channel.as_ref(),
+        )?;
         *dispatched = true;
         let cancel = self.stop.child_token();
         self.start_turn(id, turn, &prompt, cancel.clone(), target);
@@ -218,6 +232,7 @@ impl Agy {
             config: self.config.clone(),
             cancel,
             child,
+            channel,
             runtime: self.runtime.clone(),
             sessions: self.sessions.clone(),
             events: self.events.clone(),
@@ -272,6 +287,7 @@ impl Agy {
         selection: Option<&Value>,
         cwd: &str,
         conversation: Option<&str>,
+        channel: Option<&channel::ChannelHome>,
     ) -> Result<tokio::process::Child, Error> {
         let child = if self.stop.is_cancelled() {
             Err(Error::unavailable())
@@ -282,6 +298,7 @@ impl Agy {
                 cwd,
                 conversation,
                 selection,
+                channel,
             )
         };
         if let Some(runtime) = &self.runtime {
@@ -371,7 +388,7 @@ impl HarnessDriver for Agy {
             "workspaces":self.config.workspaces.iter().map(|workspace|json!({"id":workspace.id})).collect::<Vec<_>>(),
             "capabilities":{"workingDirectory":self.config.projects,"history":true,
                 "historyWithoutUsage":true,"create":true,"resume":true,"interrupt":true,"models":true,
-                "interactions":false,"sessionChannels":false,"attachments":[]}})
+                "interactions":false,"sessionChannels":self.config.projects,"attachments":[]}})
     }
 
     fn active_sessions(&self) -> Option<usize> {

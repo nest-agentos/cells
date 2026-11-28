@@ -165,6 +165,10 @@ async fn native_mcp_transport_uses_the_same_scope_reports_and_revocation() {
     let config=service.channels.config(id,&cwd,"alice").unwrap().unwrap();let authorization=config["mcp_servers.cells_session"]["http_headers"]["Authorization"].as_str().unwrap();
     let native=|method:&str,params:Value|Request::post("/v1/channel/mcp").header("authorization",authorization).header("content-type","application/json").body(Body::from(json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string())).unwrap();
     let (status,value)=response(&state,native("initialize",json!({"protocolVersion":"2025-11-25"}))).await;assert_eq!(status,StatusCode::OK);assert_eq!(value["result"]["protocolVersion"],"2025-11-25");
+    let roots=Request::post("/v1/channel/mcp").header("authorization",authorization).header("content-type","application/json")
+        .body(Body::from(json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed",
+            "params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}).to_string())).unwrap();
+    assert_eq!(response(&state,roots).await.0,StatusCode::ACCEPTED);
     let (_,value)=response(&state,native("tools/list",json!({}))).await;assert_eq!(value["result"]["tools"].as_array().unwrap().len(),5);
     let (_,value)=response(&state,native("tools/call",json!({"name":"session_report","arguments":{"id":"proof","message":{"type":"progress","content":"Native proof"}}}))).await;
     assert_eq!(value["result"]["structuredContent"]["accepted"],true);assert!(value["result"].get("resultType").is_none());

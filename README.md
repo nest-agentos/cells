@@ -395,6 +395,8 @@ Cells 从 `agy models` 获取当前账号的模型及可用推理等级。会话
 
 Cells 通过 [headless NDJSON](https://antigravity.google/docs/cli/headless/) 创建会话、流式处理文本、续接同一原生对话和中断当前轮次。项目执行使用当前项目的目录、挂载及网络策略。续接可使用原生对话的上下文，网页显示 Cells 当前进程内记录的最近 12 轮。CLI 按自身规则处理工具权限，网页审批和附件暂未接入。
 
+项目会话打开 Cells 会话通道后，驱动为本轮配置 5 个通道 MCP 工具，可读取上下文、提交请求和报告以及读取回执。凭据只写入 Cells 私有临时目录，原生账号和对话目录仍复用配置的 agy 数据目录。新一轮按会话和当前工作目录重新核对通道，进程结束后移除临时配置。常规会话沿用原 profile。
+
 ### Claude Code
 
 配置已安装的 Claude CLI；省略 `home` 时读取运行 Cells 的有效系统用户的 `~/.claude`，显式本机私有目录对应 `CLAUDE_CONFIG_DIR`。多身份配置的追加式模板见 [profiles/claude.example.toml](profiles/claude.example.toml)，须绑定已有 principal。项目实例复用 ProjectLauncher 和 Bubblewrap 的目录、mounts、网络授权：

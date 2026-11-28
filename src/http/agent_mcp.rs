@@ -14,6 +14,10 @@ pub fn authorized(state: &State, headers: &HeaderMap) -> bool {
 pub async fn endpoint(AxumState(state): AxumState<Arc<State>>, headers: HeaderMap, Json(body): Json<Value>) -> Result<Response, Error> {
     access::origin(&state, &headers)?;
     if !authorized(&state,&headers) {return Err(Error::unauthenticated());}
+    if body["jsonrpc"]=="2.0"&&body.get("id").is_none()
+        &&matches!(body["method"].as_str(),Some("notifications/initialized"|"notifications/roots/list_changed")) {
+        return Ok(StatusCode::ACCEPTED.into_response());
+    }
     let modern=body["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"].as_str()==Some("2026-07-28");
     if !modern {return native(&state,&headers,&body);}
     let id = &body["id"];
@@ -59,7 +63,6 @@ fn native(state:&State,headers:&HeaderMap,body:&Value)->Result<Response,Error> {
     let method=body["method"].as_str().ok_or_else(Error::invalid)?;
     if body["jsonrpc"]!="2.0" {return Err(Error::invalid());}
     if let Some(version)=headers.get("mcp-protocol-version") {if !VERSIONS.contains(&version.to_str().map_err(|_|Error::invalid())?){return Err(Error::invalid());}}
-    if method=="notifications/initialized"&&body.get("id").is_none(){return Ok(StatusCode::ACCEPTED.into_response());}
     let id=&body["id"];if !(id.is_string()||id.is_u64()||id.is_i64()){return Err(Error::invalid());}
     let result=match method {
         "initialize"=>{let requested=body["params"]["protocolVersion"].as_str().unwrap_or("");

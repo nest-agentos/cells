@@ -25,10 +25,11 @@ pub struct HarnessHome<'a> {
     pub root: &'a Path,
     pub data_subdirectory: Option<&'a str>,
     pub socket: Option<(&'a Path, &'a str)>,
+    pub private_home: Option<&'a Path>,
 }
 impl<'a> HarnessHome<'a> {
     fn whole(root: &'a Path) -> Self {
-        Self { root, data_subdirectory: None, socket: None }
+        Self { root, data_subdirectory: None, socket: None, private_home: None }
     }
 }
 pub struct Bubblewrap {
@@ -51,7 +52,7 @@ impl ProjectLauncher for Bubblewrap {
         if let Some((profile, values)) = environment { super::execution::prepare(&mut prepared, Some(profile), values)?; }
         let command = &mut prepared.command;
         if home.data_subdirectory.is_some() {
-            command.args(["--setenv", "HOME"]).arg(home.root);
+            command.args(["--setenv", "HOME"]).arg(home.private_home.unwrap_or(home.root));
         }
         if self.network {
             network(command);
@@ -103,6 +104,11 @@ fn mount_harness_home(prepared: &mut Prepared, layout: &HarnessHome<'_>) -> Resu
         "/harness",
     ]);
     prepared.directories.extend([home, compatibility_home]);
+    if let Some(path) = layout.private_home {
+        let directory = crate::fs::Export::open(path)?.try_clone_root()?;
+        command.arg("--ro-bind-fd").arg(directory.as_raw_fd().to_string()).arg(path);
+        prepared.directories.push(directory);
+    }
     Ok(native_home)
 }
 

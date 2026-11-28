@@ -41,18 +41,26 @@ pub(super) fn prompt(args: &Value) -> Result<String, Error> {
     Ok(prompt.into())
 }
 
-fn arguments(conversation: Option<&str>, selection: Option<&Value>) -> Vec<String> {
+fn arguments(
+    conversation: Option<&str>,
+    selection: Option<&Value>,
+    settings: Option<&Value>,
+) -> Vec<String> {
     let mut flags = [
         "--input-format",
         "stream-json",
         "--output-format",
         "stream-json",
         "--settings",
-        r#"{"agentMode":"","allowNonWorkspaceAccess":false}"#,
-        "--disable-slash-commands",
     ]
     .map(str::to_owned)
     .to_vec();
+    flags.push(
+        settings
+            .map(Value::to_string)
+            .unwrap_or_else(|| r#"{"agentMode":"","allowNonWorkspaceAccess":false}"#.to_owned()),
+    );
+    flags.push("--disable-slash-commands".into());
     if let Some(id) = conversation {
         flags.extend(["--conversation".into(), id.into()]);
     }
@@ -72,14 +80,17 @@ pub(super) fn launch(
     cwd: &str,
     conversation: Option<&str>,
     selection: Option<&Value>,
+    channel: Option<&channel::ChannelHome>,
 ) -> Result<Child, Error> {
-    let flags = arguments(conversation, selection);
+    let flags = arguments(conversation, selection, channel.map(|home| &home.settings));
     let socket = keyring_socket(config);
     let home = HarnessHome {
         root: config.agy_home(),
         data_subdirectory: Some(AGY_DATA_DIRECTORY),
         socket: socket.as_deref().map(|path| (path, SANDBOX_KEYRING)),
+        private_home: channel.map(channel::ChannelHome::path),
     };
+    let invocation_home = home.private_home.unwrap_or(home.root);
     let mut prepared = runtime
         .map(|runtime| runtime.prepare_at_with_home(config, flags.clone(), cwd, home))
         .transpose()?;
@@ -98,7 +109,7 @@ pub(super) fn launch(
     if let Some(runtime) = runtime {
         runtime.finish_environment(&mut command)?;
     }
-    command.env("HOME", config.agy_home());
+    command.env("HOME", invocation_home);
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -159,6 +170,7 @@ pub(super) struct Work {
     pub config: ProfileConfig,
     pub cancel: CancellationToken,
     pub child: Child,
+    pub channel: Option<channel::ChannelHome>,
     pub runtime: Option<Arc<ProjectRuntime>>,
     pub sessions: Sessions,
     pub events: Arc<Mutex<Events>>,
@@ -194,6 +206,12 @@ impl Work {
                     .ok_or_else(|| failure("AGY_EXIT_FAILED"))
             })
         });
+        let cleanup = self
+            .channel
+            .take()
+            .map(channel::ChannelHome::close)
+            .transpose();
+        let result = result.and(cleanup.map(|_| ()));
         self.finish(output, &result);
         self.admit(result.map_err(admission_error));
         crate::core::events::emit(
@@ -319,7 +337,8 @@ impl Work {
         if step["conversation_id"].as_str() != output.conversation.as_deref() {
             return Err(failure("AGY_CONVERSATION_MISMATCH"));
         }
-        if step["step_type"] == "user_input" && step["state"] == "DONE" {
+        if step["step_type"] == "user_input" && step["state"] == "DONE" && self.accepted.is_some() {
+            self.record_admitted_input();
             self.admit(Ok(()));
         }
         if step["step_type"] != "agent_response" {
@@ -331,6 +350,22 @@ impl Work {
                 json!({"threadId":self.id,"turnId":self.turn,"itemId":self.item_id(),"delta":delta}));
         }
         Ok(())
+    }
+
+    fn record_admitted_input(&self) {
+        let item = self.user_item();
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            let session = sessions.get_mut(&self.id).unwrap();
+            session
+                .turns
+                .push_back(json!({"id":self.turn,"status":"inProgress","items":[item]}));
+            trim_turns(&mut session.turns);
+        }
+        self.emit(
+            "item/completed",
+            json!({"threadId":self.id,"turnId":self.turn,"item":item}),
+        );
     }
 
     async fn cleanup(&mut self, graceful: bool) -> Result<std::process::ExitStatus, Error> {
@@ -371,13 +406,22 @@ impl Work {
         session.summary["updatedAt"] = json!(now());
         session.cancel = None;
         let items = self.items(output.response);
+        let admitted = session
+            .turns
+            .back()
+            .is_some_and(|row| row["id"] == self.turn);
+        if admitted {
+            session.turns.pop_back();
+        }
         session
             .turns
-            .push_back(json!({"id":self.turn,"items":items}));
-        if session.turns.len() > 12 {
-            session.turns.pop_front();
-        }
-        self.complete(items, status, result.as_ref().err().map(|error| error.code));
+            .push_back(json!({"id":self.turn,"status":status,"items":items}));
+        trim_turns(&mut session.turns);
+        self.complete(
+            items.into_iter().skip(usize::from(admitted)),
+            status,
+            result.as_ref().err().map(|error| error.code),
+        );
     }
 
     fn disconnect_unconfirmed(&self) {
@@ -396,11 +440,13 @@ impl Work {
         );
     }
 
+    fn user_item(&self) -> Value {
+        json!({"id":format!("{}-user",self.turn),"type":"userMessage",
+            "content":[{"type":"text","text":self.prompt}],"turnId":self.turn,"status":"completed"})
+    }
+
     fn items(&self, response: String) -> Vec<Value> {
-        let mut items = vec![
-            json!({"id":format!("{}-user",self.turn),"type":"userMessage",
-            "content":[{"type":"text","text":self.prompt}],"turnId":self.turn,"status":"completed"}),
-        ];
+        let mut items = vec![self.user_item()];
         if !response.is_empty() {
             items.push(
                 json!({"id":self.item_id(),"type":"agentMessage","text":response,
@@ -410,7 +456,7 @@ impl Work {
         items
     }
 
-    fn complete(&self, items: Vec<Value>, status: &str, code: Option<&str>) {
+    fn complete(&self, items: impl Iterator<Item = Value>, status: &str, code: Option<&str>) {
         for item in items {
             self.emit(
                 "item/completed",
@@ -442,6 +488,12 @@ impl Work {
             }
             let _ = accepted.send(result);
         }
+    }
+}
+
+fn trim_turns(turns: &mut VecDeque<Value>) {
+    if turns.len() > 12 {
+        turns.pop_front();
     }
 }
 
