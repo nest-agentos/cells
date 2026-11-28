@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::time::Instant;
 
 #[derive(Clone, Copy)]
-pub enum Driver { Claude, Codex, Dsh }
+pub enum Driver { Claude, Codex, Dsh, Agy }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Decision { ProjectDeny, ProjectAllow, SessionAllow, RepeatedRead }
@@ -34,6 +34,7 @@ fn current(events: &Events, driver: Driver) -> Option<(u64, HarnessApproval)> {
         Driver::Claude => defaults.claude,
         Driver::Codex => defaults.codex,
         Driver::Dsh => defaults.dsh,
+        Driver::Agy => defaults.agy,
     };
     Some((revision, policy))
 }
@@ -59,6 +60,10 @@ pub fn consider(events: &Events, driver: Driver, session: &str, read: bool) -> O
     let (revision, policy) = current(events, driver)?;
     let session_granted = events.approval_grants.get(session) == Some(&revision);
     decide(policy, read, session_granted)
+}
+
+pub fn denies(events: &Events, driver: Driver) -> bool {
+    current(events, driver).is_some_and(|(_, policy)| policy == HarnessApproval::Deny)
 }
 
 fn decide(policy: HarnessApproval, read: bool, session_granted: bool) -> Option<Decision> {

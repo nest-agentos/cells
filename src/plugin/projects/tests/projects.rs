@@ -738,15 +738,16 @@ async fn approval_defaults_have_an_independent_persistent_revision() {
     let first = register(&state, "group/existing", false).await;
     let second = register(&state, "group/other", true).await;
     let args = json!({"projectId":first["id"],"revision":0,
-        "defaults":{"claude":"allowRead","codex":"deny","dsh":"allowAll"}});
+        "defaults":{"claude":"allowRead","codex":"deny","dsh":"allowAll","agy":"allowRead"}});
     let saved = call(&state, 0, "project_set_harness_approvals", args.clone()).await.unwrap();
     assert_eq!(saved["harnessApprovals"]["revision"], 1);
+    assert_eq!(saved["harnessApprovals"]["defaults"]["agy"], "allowRead");
     let stale = call(&state, 0, "project_set_harness_approvals", args).await.unwrap_err();
     assert_eq!(stale.code, "HARNESS_APPROVAL_POLICY_CHANGED");
     let project = call(&state, 0, "project_read", json!({"projectId":first["id"]})).await.unwrap();
     assert_eq!(project["project"]["revision"], first["revision"]);
     let other = call(&state, 0, "project_execution", json!({"projectId":second["id"]})).await.unwrap();
-    assert_eq!(other["harnessApprovals"]["defaults"], json!({"claude":"ask","codex":"ask","dsh":"ask"}));
+    assert_eq!(other["harnessApprovals"]["defaults"], json!({"claude":"ask","codex":"ask","dsh":"ask","agy":"ask"}));
     drop(state);
     let reopened = State::from_config(&config).unwrap();
     let settings = call(&reopened, 0, "project_execution", json!({"projectId":first["id"]})).await.unwrap();
@@ -1354,4 +1355,74 @@ async fn resolve_path_rechecks_current_principal_and_revoked_export() {
     drop(state); config.exports[0].grants.clear();
     let state = State::from_config(&config).unwrap();
     assert!(call(&state,0,"project_resolve_path",args).await.is_err());
+}
+
+#[tokio::test]
+async fn agy_approvals_follow_live_project_defaults() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+    let root = tempfile::tempdir().unwrap();
+    let mut config = deployment(root.path());
+    config.projects.as_mut().unwrap().isolation = cells::projects::model::Isolation::None;
+    let home = root.path().join("agy");
+    let command = root.path().join("agy-peer");
+    std::fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+    std::fs::write(root.path().join("exports/group/existing/proof.txt"), "fixture").unwrap();
+    std::fs::write(&command, r#"#!/bin/sh
+set -eu
+[ "$1" = acp ]
+session=12345678-1234-4234-8234-123456789abc
+reply() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$1"; }
+while IFS= read -r frame; do
+    id=$(printf %s "$frame" | sed -n 's/.*"id":\([0-9]*\),.*/\1/p')
+    case "$frame" in
+        *'"method":"initialize"'*) reply '{"protocolVersion":1}' ;;
+        *'"method":"session/new"'*|*'"method":"session/resume"'*)
+            reply "{\"sessionId\":\"$session\",\"configOptions\":[{\"id\":\"mode\",\"currentValue\":\"auto\"}]}" ;;
+        *'"method":"session/set_config_option"'*)
+            case "$frame" in *'"configId":"mode"'*'"value":"default"'*) ;; *) exit 6;; esac
+            reply '{"configOptions":[{"id":"mode","currentValue":"default"}]}' ;;
+        *'"method":"session/prompt"'*)
+            case "$frame" in
+              *execute*) tool='{"name":"run_command","kind":"execute","title":"A command"}' ;;
+              *) tool=$(printf '{"name":"read_file","kind":"read","rawInput":{"Path":"%s/proof.txt"}}' "$PWD") ;;
+            esac
+            printf '{"jsonrpc":"2.0","id":"tool","method":"session/request_permission","params":{"sessionId":"%s","toolCall":%s,"options":[{"kind":"allow_once","optionId":"yes"},{"kind":"reject_once","optionId":"no"}]}}\n' "$session" "$tool"
+            IFS= read -r answer
+            case "$answer" in *'"optionId":"yes"'*) text=allowed;; *'"optionId":"no"'*) text=denied;; *) exit 7;; esac
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$session" "$text"
+            reply '{"stopReason":"end_turn"}' ;;
+        *'"method":"session/close"'*) reply '{}' ;;
+        *) exit 8 ;;
+    esac
+done
+"#).unwrap();
+    std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700)).unwrap();
+    config.harnesses = vec![toml::from_str(&format!("id='agy'\nkind='agy'\nprojects=true\ncommand={command:?}\nhome={home:?}")).unwrap()];
+    let state = State::from_config(&config).unwrap();
+    cells::process::enable(&state).await.unwrap();
+    let project = register(&state, "group/existing", false).await;
+    let harness = state.services.require::<cells::harness::Harnesses>().unwrap();
+    let mut scope = json!({"profileId":"agy","projectId":project["id"],"revision":project["revision"],
+        "epoch":harness.profiles()["epoch"],"workspaceId":project["id"],"requestId":"create"});
+    let created = harness.project_call(&state, 0, "harness_create", scope.clone()).await.unwrap();
+    scope["sessionId"] = created["result"]["session"]["id"].clone();
+    assert!(scope["sessionId"].is_string(), "{created}");
+    for (revision, policy, prompt, expected) in [(0,"allowRead","read","allowed"),(1,"allowAll","execute","allowed"),(2,"deny","execute","denied")] {
+        call(&state, 0, "project_set_harness_approvals", json!({"projectId":project["id"],"revision":revision,"defaults":{"agy":policy}})).await.unwrap();
+        let request_id = format!("turn-{revision}");
+        let mut args = scope.clone();
+        args["requestId"] = json!(request_id);
+        args["prompt"] = json!(prompt);
+        let result = harness.project_call(&state, 0, "harness_turn", args).await.unwrap();
+        assert_eq!(result["outcome"], "committed", "{result}");
+        let history = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let history = harness.project_call(&state, 0, "harness_session_read", scope.clone()).await.unwrap();
+                if history["session"]["lastTurnId"] == request_id { break history; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(history["turns"].as_array().unwrap().last().unwrap()["items"][1]["text"], expected);
+    }
 }

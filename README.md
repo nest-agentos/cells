@@ -397,6 +397,8 @@ Cells 从 `agy models` 获取当前账号的模型及可用推理等级。会话
 
 项目会话打开 Cells 会话通道后，该轮沿用 [headless NDJSON](https://antigravity.google/docs/cli/headless/) 和现有 MCP 权限配置。驱动开放 5 个获准的通道工具，用来读取上下文、提交请求和报告以及读取回执。凭据只写入 Cells 私有临时目录。新一轮按会话和当前工作目录重新核对通道，进程结束后移除临时配置。
 
+AGY 的 ACP 工具审批使用项目执行设置中的 Cells 授权策略。「允许读」适用于能核验为项目内文件读取的请求，「都允许」适用于驱动能识别的原生工具。未识别工具提示逐次确认。会话可以授权重复读取或允许所有可识别的原生工具，授权绑定到当前策略版本。使用 `/permissions` 查看策略，使用 `/permissions:reset` 撤销会话授权。旧版 CLI 模式和带 Cells 会话通道的轮次仍使用既有 MCP 权限，启用其它项目策略时要求 ACP 并拒绝旧传输。
+
 ### Claude Code
 
 配置已安装的 Claude CLI；省略 `home` 时读取运行 Cells 的有效系统用户的 `~/.claude`，显式本机私有目录对应 `CLAUDE_CONFIG_DIR`。多身份配置的追加式模板见 [profiles/claude.example.toml](profiles/claude.example.toml)，须绑定已有 principal。项目实例复用 ProjectLauncher 和 Bubblewrap 的目录、mounts、网络授权：

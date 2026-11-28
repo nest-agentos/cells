@@ -1,111 +1,10 @@
 //! ACP exchanges are scoped to one already-authorized Cells turn.
-use super::{json, process, Error, Value};
-use sha2::{Digest, Sha256};
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use super::{acp_approval, json, process, Error, Value};
+use std::time::Duration;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, ChildStdout},
-    sync::oneshot,
 };
-
-pub(super) struct Approval {
-    pub id: String,
-    allow: Option<String>,
-    reject: Option<String>,
-    reply: Mutex<Option<oneshot::Sender<Value>>>,
-}
-
-impl Approval {
-    pub fn respond(&self, decision: &str) -> Result<(), Error> {
-        let option = match decision {
-            "accept" => Some(self.allow.as_ref().ok_or_else(Error::invalid)?),
-            "decline" => Some(self.reject.as_ref().ok_or_else(Error::invalid)?),
-            "cancel" => None,
-            _ => return Err(Error::invalid()),
-        };
-        self.reply
-            .lock()
-            .unwrap()
-            .take()
-            .ok_or_else(Error::invalid)?
-            .send(permission_result(option))
-            .map_err(|_| Error::not_found("ENOENT"))
-    }
-}
-
-fn permission_result(option: Option<&String>) -> Value {
-    json!({"outcome":match option {
-        Some(id) => json!({"outcome":"selected","optionId":id}),
-        None => json!({"outcome":"cancelled"}),
-    }})
-}
-
-async fn request_permission(frame: &Value, session: &str, work: &process::Work) -> Option<Value> {
-    let params = &frame["params"];
-    if params["sessionId"] != session {
-        return None;
-    }
-    let options = params["options"].as_array()?;
-    let select = |kind: &str| {
-        options.iter().find(|row| row["kind"] == kind)?["optionId"]
-            .as_str()
-            .filter(|id| !id.is_empty() && id.len() <= 256)
-            .map(str::to_owned)
-    };
-    let (allow, reject) = (select("allow_once"), select("reject_once"));
-    if allow.is_none() && reject.is_none() {
-        return None;
-    }
-    let id = format!(
-        "agy-acp-{:x}",
-        Sha256::digest(json!([work.id, work.turn, frame["id"]]).to_string())
-    );
-    let (sender, receiver) = oneshot::channel();
-    let mut decisions = vec!["cancel"];
-    if allow.is_some() {
-        decisions.push("accept");
-    }
-    if reject.is_some() {
-        decisions.push("decline");
-    }
-    let approval = Arc::new(Approval {
-        id: id.clone(),
-        allow,
-        reject,
-        reply: Mutex::new(Some(sender)),
-    });
-    work.sessions.lock().unwrap().get_mut(&work.id)?.approval = Some(approval);
-    let tool = &params["toolCall"];
-    let title: String = tool["title"]
-        .as_str()
-        .unwrap_or("AGY")
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(200)
-        .collect();
-    let method = if tool["kind"] == "edit" {
-        "item/fileChange/requestApproval"
-    } else {
-        "item/commandExecution/requestApproval"
-    };
-    if work
-        .events
-        .lock()
-        .unwrap()
-        .push(json!({"id":id,"method":method,
-        "params":{"threadId":work.id,"turnId":work.turn,"toolName":title,"decisions":decisions}}))
-        .is_err()
-    {
-        return None;
-    }
-    let result = receiver.await.ok();
-    work.sessions.lock().unwrap().get_mut(&work.id)?.approval = None;
-    work.resolve_approval(&id);
-    result
-}
 
 pub(super) struct Exchange {
     input: ChildStdin,
@@ -178,7 +77,7 @@ impl Exchange {
         } else {
             "session/new"
         };
-        let reply = self.request(method, params).await?;
+        let mut reply = self.request(method, params).await?;
         let session = process::conversation_id(&reply["sessionId"])?.to_owned();
         if work
             .conversation
@@ -191,6 +90,9 @@ impl Exchange {
             work.bind(&session).await?;
         }
         output.conversation = Some(session.clone());
+        if work.runtime.is_some() {
+            reply = self.set_option(&session, reply, "mode", "default").await?;
+        }
         self.configure(&session, work.selection.as_ref(), reply)
             .await?;
         Ok(session)
@@ -209,22 +111,33 @@ impl Exchange {
             let Some(value) = selection[field].as_str() else {
                 continue;
             };
-            let option = config_option(&reply, config)
-                .ok_or_else(|| process::failure("AGY_ACP_SELECTION_UNAVAILABLE"))?;
-            if option["currentValue"] == value {
-                continue;
-            }
-            reply = self
-                .request(
-                    "session/set_config_option",
-                    json!({"sessionId":session,"configId":config,"value":value}),
-                )
-                .await?;
-            if config_option(&reply, config).is_none_or(|option| option["currentValue"] != value) {
-                return Err(process::failure("AGY_ACP_SELECTION_REJECTED"));
-            }
+            reply = self.set_option(session, reply, config, value).await?;
         }
         Ok(())
+    }
+
+    async fn set_option(
+        &mut self,
+        session: &str,
+        reply: Value,
+        config: &str,
+        value: &str,
+    ) -> Result<Value, Error> {
+        let option = config_option(&reply, config)
+            .ok_or_else(|| process::failure("AGY_ACP_SELECTION_UNAVAILABLE"))?;
+        if option["currentValue"] == value {
+            return Ok(reply);
+        }
+        let updated = self
+            .request(
+                "session/set_config_option",
+                json!({"sessionId":session,"configId":config,"value":value}),
+            )
+            .await?;
+        if config_option(&updated, config).is_none_or(|option| option["currentValue"] != value) {
+            return Err(process::failure("AGY_ACP_SELECTION_REJECTED"));
+        }
+        Ok(updated)
     }
 
     async fn send(&mut self, method: &str, params: Value) -> Result<u64, Error> {
@@ -291,15 +204,27 @@ impl Exchange {
                 }
             }
             Some("session/request_permission") if !frame["id"].is_null() => {
-                let result = match turn {
-                    Some((session, work, _)) if frame["params"]["sessionId"] == *session => {
-                        work.observe_admission();
-                        request_permission(frame, session, work).await
+                if let Some((session, work, _)) =
+                    turn.filter(|(session, _, _)| frame["params"]["sessionId"] == *session)
+                {
+                    work.observe_admission();
+                    let reply = acp_approval::request(frame, work).await;
+                    self.denied |= reply.is_none();
+                    let result = reply
+                        .as_ref()
+                        .map(|r| r.value.clone())
+                        .unwrap_or_else(acp_approval::cancelled);
+                    let sent = self
+                        .write(json!({"jsonrpc":"2.0","id":frame["id"],"result":result}))
+                        .await;
+                    if let Some(reply) = reply {
+                        reply.finish(work, sent);
                     }
-                    _ => None,
-                };
-                self.denied |= result.is_none();
-                self.write(json!({"jsonrpc":"2.0","id":frame["id"],"result":result.unwrap_or_else(|| permission_result(None))})).await?;
+                    sent?;
+                } else {
+                    self.denied = true;
+                    self.write(json!({"jsonrpc":"2.0","id":frame["id"],"result":acp_approval::cancelled()})).await?;
+                }
             }
             _ if !frame["id"].is_null() => {
                 self.write(json!({"jsonrpc":"2.0","id":frame["id"],"error":{"code":-32601,"message":"Method not available"}})).await?;

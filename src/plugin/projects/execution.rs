@@ -22,6 +22,8 @@ pub struct HarnessApprovals {
     pub dsh: HarnessApproval,
     #[serde(default)]
     pub claude: HarnessApproval,
+    #[serde(default)]
+    pub agy: HarnessApproval,
 }
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

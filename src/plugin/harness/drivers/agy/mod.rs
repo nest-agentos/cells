@@ -1,5 +1,6 @@
 //! Google Antigravity's headless protocol and native catalogs.
 mod acp;
+mod acp_approval;
 mod bindings;
 mod catalog;
 mod channel;
@@ -35,7 +36,8 @@ struct Session {
     cancel: Option<CancellationToken>,
     selection: Option<Value>,
     context: Option<Value>,
-    approval: Option<Arc<acp::Approval>>,
+    approval: Option<Arc<acp_approval::Approval>>,
+    read_grants: BTreeMap<[u8; 32], u64>,
 }
 
 type Sessions = Arc<Mutex<BTreeMap<String, Session>>>;
@@ -107,6 +109,7 @@ impl Agy {
             selection: None,
             context: None,
             approval: None,
+            read_grants: Default::default(),
         });
         Ok(json!({"session":session.summary}))
     }
@@ -170,6 +173,7 @@ impl Agy {
             selection: None,
             context: None,
             approval: None,
+            read_grants: Default::default(),
         })
     }
 
@@ -225,6 +229,7 @@ impl Agy {
             .map(|runtime| channel::ChannelHome::prepare(&self.config, runtime, &cwd, id))
             .transpose()?
             .flatten();
+        self.ensure_approval_transport(channel.is_some())?;
         if let Some(runtime) = &self.runtime {
             runtime.begin(id, turn).await?;
         }
@@ -378,6 +383,19 @@ impl Agy {
         Ok(json!({"interrupted":true}))
     }
 
+    fn ensure_approval_transport(&self, channel: bool) -> Result<(), Error> {
+        use crate::projects::execution::HarnessApproval;
+        let explicit = self
+            .runtime
+            .as_ref()
+            .and_then(|runtime| runtime.approval_policy().ok())
+            .is_some_and(|(_, defaults)| defaults.agy != HarnessApproval::Ask);
+        if explicit && (channel || self.config.agy_stream_json) {
+            return Err(Error::conflict("AGY_APPROVAL_REQUIRES_ACP"));
+        }
+        Ok(())
+    }
+
     fn respond(&self, args: &Value) -> Result<Value, Error> {
         let id = string(args, "nativeRequestId")?;
         let decision = string(&args["response"], "decision")?;
@@ -390,8 +408,54 @@ impl Agy {
             .find(|approval| approval.id == id)
             .cloned()
             .ok_or_else(|| Error::not_found("ENOENT"))?;
-        approval.respond(decision)?;
+        approval.respond(decision, &self.events, self.runtime.as_deref())?;
         Ok(json!({}))
+    }
+
+    fn approval_commands() -> Value {
+        use super::{approval_policy, commands};
+        json!({"commands":commands::normalize(&json!([
+            commands::query("permissions", "Read Cells approval policy"),
+            approval_policy::reset_command(),
+        ]))})
+    }
+
+    async fn approval_query(&self, args: &Value) -> Result<Value, Error> {
+        use super::{approval_policy, commands};
+        commands::verify_query(args, &Self::approval_commands())?;
+        let id = string(args, "sessionId")?;
+        self.find_session(id).await?;
+        let mut status = approval_policy::status(
+            &self.events.lock().unwrap(),
+            approval_policy::Driver::Agy,
+            id,
+        );
+        status["reset"] = json!("/permissions:reset");
+        commands::result(args, status)
+    }
+
+    async fn approval_reset(&self, args: &Value) -> Result<Value, Error> {
+        use super::{approval_policy, commands};
+        if args["command"] != "permissions:reset" {
+            return Err(Error::unsupported());
+        }
+        commands::verify(args, &Self::approval_commands()["commands"][1])?;
+        let id = string(args, "sessionId")?;
+        self.find_session(id).await?;
+        if self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|session| session.cancel.is_some())
+        {
+            return Err(Error::busy());
+        }
+        let result = approval_policy::reset(&mut self.events.lock().unwrap(), id, args)?;
+        if let Some(session) = self.sessions.lock().unwrap().get_mut(id) {
+            session.read_grants.clear();
+        }
+        Ok(result)
     }
 
     async fn mutate(
@@ -407,6 +471,7 @@ impl Agy {
             "harness_turn" => self.turn(args, dispatched).await,
             "harness_interrupt" => self.interrupt(args),
             "harness_respond" if !self.config.agy_stream_json => self.respond(args),
+            "harness_command" if !self.config.agy_stream_json => self.approval_reset(args).await,
             _ => Err(Error::unsupported()),
         }
     }
@@ -428,7 +493,8 @@ impl HarnessDriver for Agy {
             "workspaces":self.config.workspaces.iter().map(|workspace|json!({"id":workspace.id})).collect::<Vec<_>>(),
             "capabilities":{"workingDirectory":self.config.projects,"history":true,
                 "historyWithoutUsage":true,"create":true,"resume":true,"interrupt":true,"models":true,"metrics":!self.config.agy_stream_json,
-                "interactions":!self.config.agy_stream_json,"sessionChannels":self.config.projects,"attachments":[]}})
+                "interactions":!self.config.agy_stream_json,"slashCommands":!self.config.agy_stream_json,
+                "commandQueries":!self.config.agy_stream_json,"sessionChannels":self.config.projects,"attachments":[]}})
     }
 
     fn active_sessions(&self) -> Option<usize> {
@@ -458,6 +524,13 @@ impl HarnessDriver for Agy {
                 "harness_session_metrics" if !self.config.agy_stream_json => {
                     self.metrics(&args).await
                 }
+                "harness_commands" if !self.config.agy_stream_json => {
+                    if let Some(id) = args["sessionId"].as_str() {
+                        self.find_session(id).await?;
+                    }
+                    Ok(Self::approval_commands())
+                }
+                "harness_query" if !self.config.agy_stream_json => self.approval_query(&args).await,
                 "harness_models" => self.read_models(&args).await,
                 _ => Err(Error::unsupported()),
             }
