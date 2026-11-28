@@ -185,6 +185,7 @@ pub(super) struct Work {
     pub events: Arc<Mutex<Events>>,
     pub accepted: Option<tokio::sync::oneshot::Sender<Result<(), (Error, bool)>>>,
     pub prompt_dispatched: bool,
+    pub(super) activity: super::activity::TurnActivity,
     pub _permit: OwnedSemaphorePermit,
     pub _quota_activity: super::quota::TurnActivity,
 }
@@ -217,12 +218,7 @@ impl Work {
             conversation: self.conversation.clone(),
             ..Default::default()
         };
-        let cancel = self.cancel.clone();
-        let result = tokio::select! {
-            _ = cancel.cancelled() => Err(Error::cancelled()),
-            result = tokio::time::timeout(Duration::from_secs(300), self.exchange(&mut output)) =>
-                result.unwrap_or_else(|_| Err(Error::timed_out())),
-        };
+        let result = self.exchange_until_done(&mut output).await;
         let exit = self.cleanup(result.is_ok()).await;
         let result = exit.and_then(|status| {
             result.and_then(|()| {
@@ -247,11 +243,22 @@ impl Work {
                 crate::core::events::Level::Warn
             },
             "harness.agy.turn",
-            json!({"operation":"harness_turn","operationId":self.turn,
+            json!({"operation":"harness_turn","operationId":self.turn,"sessionId":self.id,
                 "transport":transport,
                 "stage":"complete","result":if result.is_ok() {"success"} else {"failure"},
                 "code":result.err().map(|error| error.code),"elapsedMs":started.elapsed().as_millis()}),
         );
+    }
+
+    async fn exchange_until_done(&mut self, output: &mut Output) -> Result<(), Error> {
+        let cancel = self.cancel.clone();
+        let activity = self.activity.clone();
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(Error::cancelled()),
+            result = self.exchange(output) => result,
+            error = activity.expired() => Err(error),
+        }
     }
 
     async fn exchange(&mut self, output: &mut Output) -> Result<(), Error> {
@@ -358,6 +365,7 @@ impl Work {
                 }
                 output.conversation = Some(id.into());
                 *initialized = true;
+                self.activity.progress();
             }
             Some("step_update") if *initialized => self.step(&frame["step_update"], output)?,
             Some("result") => return terminal(&frame["result"], output, *initialized),
@@ -370,6 +378,11 @@ impl Work {
     fn step(&mut self, step: &Value, output: &mut Output) -> Result<(), Error> {
         if step["conversation_id"].as_str() != output.conversation.as_deref() {
             return Err(failure("AGY_CONVERSATION_MISMATCH"));
+        }
+        if step["step_type"].as_str().is_some_and(|kind| !kind.is_empty())
+            && matches!(step["state"].as_str(), Some("ACTIVE" | "DONE"))
+        {
+            self.activity.progress();
         }
         if step["step_type"] == "user_input" && step["state"] == "DONE" && self.accepted.is_some() {
             self.record_admitted_input();
@@ -387,6 +400,9 @@ impl Work {
     pub(super) fn delta(&self, output: &mut Output, delta: &str) -> Result<(), Error> {
         self.complete_reasoning(output);
         append(&mut output.response, delta)?;
+        if !delta.is_empty() {
+            self.activity.progress();
+        }
         self.emit(
             "item/agentMessage/delta",
             json!({"threadId":self.id,"turnId":self.turn,"itemId":self.item_id(),"delta":delta}),
@@ -399,6 +415,7 @@ impl Work {
             return;
         }
         append_bounded(&mut output.reasoning, delta);
+        self.activity.progress();
         self.emit(
             "item/reasoning/textDelta",
             json!({"threadId":self.id,"turnId":self.turn,"itemId":self.reasoning_item_id(),"delta":delta}),
@@ -421,6 +438,7 @@ impl Work {
         let Some(raw_id) = update["toolCallId"].as_str().filter(|id| !id.is_empty()) else {
             return;
         };
+        self.activity.progress();
         let id = format!("{}-tool-{raw_id}", self.turn);
         let index = output.tools.iter().position(|entry| entry.raw_id == raw_id);
         let is_new = index.is_none();

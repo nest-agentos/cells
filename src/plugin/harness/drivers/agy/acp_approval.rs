@@ -289,7 +289,9 @@ async fn manual(
     if work.events.lock().unwrap().push(request).is_err() {
         return None;
     }
+    work.activity.awaiting_approval();
     let result = receiver.await.ok();
+    work.activity.progress();
     work.sessions.lock().unwrap().get_mut(&work.id)?.approval = None;
     work.resolve_approval(&id);
     result

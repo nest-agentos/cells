@@ -34,6 +34,7 @@ impl Exchange {
             .await
             .map_err(|_| process::failure("AGY_ACP_SETUP_TIMEOUT"))??;
         let params = json!({"sessionId":session,"prompt":[{"type":"text","text":work.prompt}]});
+        work.activity.progress();
         work.prompt_dispatched = true;
         let id = self.send("session/prompt", params).await?;
         let result = self.reply(id, Some((&session, work, output))).await?;
@@ -207,6 +208,7 @@ impl Exchange {
                 if let Some((_, work, _)) =
                     turn.filter(|(session, _, _)| frame["params"]["sessionId"] == *session)
                 {
+                    work.activity.progress();
                     work.observe_admission();
                     let reply = acp_approval::request(frame, work).await;
                     self.denied |= reply.is_none();
@@ -289,6 +291,7 @@ fn update(
             }
         }
         Some("tool_call" | "tool_call_update") => work.tool_update(output, update),
+        Some("plan") if update["entries"].is_array() => work.activity.progress(),
         Some("usage_update") => work.context(&update["used"], &update["size"]),
         _ => (),
     }

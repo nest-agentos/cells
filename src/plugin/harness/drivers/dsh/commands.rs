@@ -15,11 +15,13 @@ impl Dsh {
                 super::super::commands::status(args, &self.summary(client, id).await?)
             }
             "permissions" => {
-                self.summary(client, id).await?;
+                let session = self.summary(client, id).await?;
                 let owned = self.sessions.lock().unwrap().contains_key(id);
                 let mut status = approval_policy::status(&self.events.lock().unwrap(), Driver::Dsh, id);
                 status["scope"] = json!(if owned {"controlled"} else {"external"});
-                status["reset"] = json!("/permissions:reset");
+                if owned && session["archived"] != true {
+                    status["reset"] = json!("/permissions:reset");
+                }
                 super::super::commands::result(args, status)
             }
             "session:models" => {
@@ -41,14 +43,13 @@ impl Dsh {
         if session["archived"] == true {
             return Ok(query_catalog("HARNESS_SESSION_ARCHIVED"));
         }
-        let _owned = self.sessions.lock().unwrap().get(id).cloned();
-        if _owned.is_none() {
+        let Some(_owned) = self.sessions.lock().unwrap().get(id).cloned() else {
             return Ok(query_catalog("DSH_SESSION_NOT_ATTACHED"));
-        }
+        };
         let rows = match client.call("commands/list", json!({"agentId":id})).await {
             Ok(rows) => rows,
             Err(error) if error.status == axum::http::StatusCode::CONFLICT => {
-                return Ok(query_catalog(error.code))
+                return Ok(incomplete_catalog(error.code, true))
             }
             Err(error) => return Err(error),
         };
@@ -140,24 +141,30 @@ impl Dsh {
 }
 
 fn query_catalog(code: &str) -> Value {
-    json!({"commands":query_commands(json!([])), "observation":{"complete":false,"code":code}})
+    incomplete_catalog(code, false)
 }
-fn query_commands(mut commands: Value) -> Value {
-    commands
-        .as_array_mut()
-        .unwrap()
-        .retain(|row| row["name"] != "session:models" && row["name"] != "permissions" && row["name"] != "permissions:reset");
+
+fn incomplete_catalog(code: &str, can_reset: bool) -> Value {
+    json!({"commands":adapter_commands(json!([]), can_reset), "observation":{"complete":false,"code":code}})
+}
+
+fn adapter_commands(mut commands: Value, can_reset: bool) -> Value {
     let rows = commands.as_array_mut().unwrap();
+    rows.retain(|row| {
+        !matches!(
+            row["name"].as_str(),
+            Some("session:models" | "permissions" | "permissions:reset")
+        )
+    });
     rows.truncate(251);
-    rows.push(approval_policy::reset_command());
+    if can_reset {
+        rows.push(approval_policy::reset_command());
+    }
     rows.push(super::super::commands::query("permissions", "Read this session's approval state"));
-    commands
-        .as_array_mut()
-        .unwrap()
-        .push(super::super::commands::query(
-            "session:models",
-            "Read this session's model selection",
-        ));
+    rows.push(super::super::commands::query(
+        "session:models",
+        "Read this session's model selection",
+    ));
     super::super::commands::with_status(commands)
 }
 fn native_catalog(rows: Value) -> Result<Value, Error> {
@@ -174,7 +181,7 @@ fn native_catalog(rows: Value) -> Result<Value, Error> {
         row["kind"] = json!("action");
         row["execution"] = json!("serial");
     }
-    Ok(json!({"commands":query_commands(commands), "observation":{"complete":true}}))
+    Ok(json!({"commands":adapter_commands(commands, true), "observation":{"complete":true}}))
 }
 
 fn validate_execution(value: Value) -> Result<Value, Error> {

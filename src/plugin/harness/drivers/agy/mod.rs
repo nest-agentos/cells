@@ -1,6 +1,7 @@
 //! Google Antigravity's headless protocol and native catalogs.
 mod acp;
 mod acp_approval;
+mod activity;
 mod bindings;
 mod catalog;
 mod channel;
@@ -274,6 +275,7 @@ impl Agy {
             events: self.events.clone(),
             accepted: Some(accepted),
             prompt_dispatched: false,
+            activity: activity::TurnActivity::new(),
             _permit: permit,
             _quota_activity: quota::begin_turn(&self.config, &self.stop),
         };

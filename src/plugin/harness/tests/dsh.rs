@@ -278,6 +278,25 @@ async fn cold_command_discovery_never_invokes_the_native_agent_lookup() {
     )
     .await;
     assert_eq!(status["outcome"], "committed");
+    let permissions = service
+        .call(
+            "harness_query",
+            json!({"profileId":"dsh","sessionId":"existing","command":"permissions","requestId":"cold-permissions"}),
+        )
+        .await
+        .unwrap();
+    let permissions: Value = serde_json::from_str(permissions["output"].as_str().unwrap()).unwrap();
+    assert_eq!(permissions["scope"], "external");
+    assert!(permissions.get("reset").is_none());
+    let reset = mutate(
+        &service,
+        "harness_command",
+        "cold-reset",
+        json!({"sessionId":"existing","command":"permissions:reset"}),
+    )
+    .await;
+    assert_eq!(reset["outcome"], "not-committed");
+    assert_eq!(reset["code"], "ECAPABILITY");
     let calls = host.state.calls.lock().unwrap();
     assert!(!calls.iter().any(|row| matches!(
         row["method"].as_str(),
@@ -312,6 +331,9 @@ async fn attached_command_catalog_busy_keeps_read_only_queries_available() {
         .await
         .unwrap();
     assert_eq!(catalog["observation"]["complete"], false);
+    assert!(catalog["commands"].as_array().unwrap().iter().any(|row| {
+        row["name"] == "permissions:reset" && row["execution"] == "serial"
+    }));
     let status = mutate(
         &service,
         "harness_command",
@@ -320,6 +342,14 @@ async fn attached_command_catalog_busy_keeps_read_only_queries_available() {
     )
     .await;
     assert_eq!(status["outcome"], "committed");
+    let reset = mutate(
+        &service,
+        "harness_command",
+        "attached-reset",
+        json!({"sessionId":"existing","command":"permissions:reset"}),
+    )
+    .await;
+    assert_eq!(reset["outcome"], "committed");
     assert!(!host
         .state
         .calls
