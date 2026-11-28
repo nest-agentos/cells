@@ -821,6 +821,11 @@
           "minLength": 1,
           "maxLength": 1024,
           "description": "Optional existing directory relative to the authorized project; requires workingDirectory capability."
+        },
+        "approvalPolicy": {
+          "type": "string",
+          "enum": ["allowAllForSession"],
+          "description": "Optional session-scoped native tool approval grant applied on creation (still subject to project deny policy)."
         }
       },
       "required": [

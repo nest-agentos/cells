@@ -56,6 +56,17 @@ pub fn reset(events: &mut Events, session: &str, args: &Value) -> Result<Value, 
     Ok(result)
 }
 
+pub fn grant_session(events: &mut Events, driver: Driver, session: &str) -> Result<bool, crate::core::error::Error> {
+    use crate::core::error::Error;
+    let Some((revision, policy)) = current(events, driver) else { return Ok(false); };
+    if policy == HarnessApproval::Deny { return Ok(false); }
+    if events.approval_grants.len() >= 256 && !events.approval_grants.contains_key(session) {
+        return Err(Error::too_many("HARNESS_APPROVAL_GRANT_LIMIT"));
+    }
+    events.approval_grants.insert(session.to_owned(), revision);
+    Ok(true)
+}
+
 pub fn consider(events: &Events, driver: Driver, session: &str, read: bool) -> Option<Decision> {
     let (revision, policy) = current(events, driver)?;
     let session_granted = events.approval_grants.get(session) == Some(&revision);

@@ -59,6 +59,10 @@ pub trait HarnessDriver: Send + Sync {
     }
     /// Release admission barriers only after the shared receipt has been persisted.
     fn operation_settled(&self, _id: &str, _receipt: &Value) {}
+    /// Pre-grant session-scoped native tool approval when requested at session creation.
+    fn grant_session_approval<'a>(&'a self, _session: &'a str) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async { Ok(()) })
+    }
     fn stop(&self);
     /// Conservative default: plugins must explicitly prove no execution or interaction is live.
     fn idle_since(&self) -> Option<std::time::Instant> {

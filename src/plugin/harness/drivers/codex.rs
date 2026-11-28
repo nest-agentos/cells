@@ -953,6 +953,17 @@ impl HarnessDriver for Codex {
             Ok(ids)
         })
     }
+    fn grant_session_approval<'a>(&'a self, session: &'a str) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            let bridge = self.bridge().await?;
+            let result = crate::harness::approval_policy::grant_session(
+                &mut bridge.events.lock().unwrap(),
+                crate::harness::approval_policy::Driver::Codex,
+                session,
+            ).map(|_| ());
+            result
+        })
+    }
     fn active_sessions(&self) -> Option<usize> {
         let bridge = self.bridge.try_lock().ok()?;
         Some(match bridge.as_ref() {

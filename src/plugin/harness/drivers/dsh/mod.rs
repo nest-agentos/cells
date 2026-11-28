@@ -174,6 +174,15 @@ impl HarnessDriver for Dsh {
     ) -> BoxFuture<'a, Result<Value, Error>> {
         Box::pin(async move { self.execute_native(name, args, &mut false).await })
     }
+    fn grant_session_approval<'a>(&'a self, session: &'a str) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            crate::harness::approval_policy::grant_session(
+                &mut self.events.lock().unwrap(),
+                crate::harness::approval_policy::Driver::Dsh,
+                session,
+            ).map(|_| ())
+        })
+    }
     fn execute_checked<'a>(
         &'a self,
         name: &'a str,

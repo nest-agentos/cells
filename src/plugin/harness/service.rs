@@ -747,6 +747,15 @@ impl Profile {
             super::driver::NativeExecution::NotStarted(error) => Err(error),
             super::driver::NativeExecution::Dispatched(result) => {
                 *dispatched = true;
+                if name == "harness_create"
+                    && args.get("approvalPolicy").and_then(Value::as_str) == Some(super::approval_policy::ALLOW_SESSION)
+                {
+                    if let Ok(value) = &result {
+                        if let Some(session_id) = value["session"]["id"].as_str() {
+                            driver.grant_session_approval(session_id).await?;
+                        }
+                    }
+                }
                 result
             }
         }
@@ -756,6 +765,13 @@ impl Profile {
         name: &str,
         args: &Value,
     ) -> Result<(Value, Option<MutationGuard>), Error> {
+        if name == "harness_create"
+            && args.get("approvalPolicy").is_some_and(|value| {
+                value.as_str() != Some(super::approval_policy::ALLOW_SESSION)
+            })
+        {
+            return Err(Error::invalid());
+        }
         if name == "harness_steer"
             && self.driver.get()?.descriptor()["capabilities"]["steer"] != true
         {

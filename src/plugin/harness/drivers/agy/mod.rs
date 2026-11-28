@@ -648,6 +648,15 @@ impl HarnessDriver for Agy {
             Ok(crate::harness::events::stream(&self.events, args))
         })
     }
+    fn grant_session_approval<'a>(&'a self, session: &'a str) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            crate::harness::approval_policy::grant_session(
+                &mut self.events.lock().unwrap(),
+                crate::harness::approval_policy::Driver::Agy,
+                session,
+            ).map(|_| ())
+        })
+    }
 
     fn read<'a>(&'a self, name: &'a str, args: Value) -> BoxFuture<'a, Result<Value, Error>> {
         Box::pin(async move {

@@ -539,6 +539,15 @@ impl HarnessDriver for Claude {
     ) -> BoxFuture<'a, Result<Value, Error>> {
         Box::pin(self.execute_command(name, args))
     }
+    fn grant_session_approval<'a>(&'a self, session: &'a str) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            crate::harness::approval_policy::grant_session(
+                &mut self.events.lock().unwrap(),
+                crate::harness::approval_policy::Driver::Claude,
+                session,
+            ).map(|_| ())
+        })
+    }
     fn stop(&self) {
         self.closed.store(true, Ordering::Release);
         for process in self.sessions.live() {
