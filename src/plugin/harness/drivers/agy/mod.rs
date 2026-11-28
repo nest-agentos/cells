@@ -6,6 +6,7 @@ mod catalog;
 mod channel;
 mod models;
 mod process;
+mod quota;
 #[cfg(test)]
 mod tests;
 
@@ -185,6 +186,16 @@ impl Agy {
         if let Some(context) = session.context {
             metrics["contextWindow"] = context;
         }
+        let quota = self.read_quota().await;
+        if let Some(value) = quota.quota {
+            metrics["quota"] = value;
+            if let Some(observed_at) = quota.observed_at {
+                metrics["observedAt"] = json!(observed_at);
+            }
+        }
+        if let Some(code) = quota.error {
+            metrics["errors"]["quota"] = json!(code);
+        }
         super::metrics::report(args, &metrics, started);
         Ok(json!({"sessionId":id,"metrics":metrics}))
     }
@@ -264,6 +275,7 @@ impl Agy {
             accepted: Some(accepted),
             prompt_dispatched: false,
             _permit: permit,
+            _quota_activity: quota::begin_turn(&self.config, &self.stop),
         };
         let trace = crate::core::trace::resume(&crate::core::trace::capture());
         self.tasks

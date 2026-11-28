@@ -186,6 +186,7 @@ pub(super) struct Work {
     pub accepted: Option<tokio::sync::oneshot::Sender<Result<(), (Error, bool)>>>,
     pub prompt_dispatched: bool,
     pub _permit: OwnedSemaphorePermit,
+    pub _quota_activity: super::quota::TurnActivity,
 }
 
 #[derive(Default)]

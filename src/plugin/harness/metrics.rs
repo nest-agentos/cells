@@ -74,6 +74,73 @@ pub(super) fn claude_quota(raw: &Value) -> Option<Value> {
         "resetsAt":raw["resetsAt"].as_u64().filter(|n|*n <= 8_640_000_000_000).and_then(|n|n.checked_mul(1000))}]}),
     )
 }
+fn agy_window_minutes(window: Option<&str>) -> Option<u64> {
+    match window? {
+        "weekly" => Some(7 * 24 * 60),
+        s if s.ends_with('h') => s[..s.len() - 1]
+            .parse::<u64>()
+            .ok()
+            .and_then(|h| h.checked_mul(60))
+            .filter(|m| *m <= MAX_SAFE),
+        s if s.ends_with('d') => s[..s.len() - 1]
+            .parse::<u64>()
+            .ok()
+            .and_then(|d| d.checked_mul(24 * 60))
+            .filter(|m| *m <= MAX_SAFE),
+        _ => None,
+    }
+}
+fn agy_reset_ms(reset_time: Option<&str>) -> Option<u64> {
+    let ms = chrono::DateTime::parse_from_rfc3339(reset_time?)
+        .ok()?
+        .timestamp_millis();
+    (ms > 0 && ms <= 8_640_000_000_000_000).then_some(ms as u64)
+}
+pub(super) fn agy_quota(raw: &Value) -> Option<Value> {
+    let groups = raw["command"]["data"]["groups"].as_array()?;
+    let mut windows = Vec::new();
+    for group in groups {
+        let Some(buckets) = group["buckets"].as_array() else {
+            continue;
+        };
+        for bucket in buckets {
+            let Some(id) = bucket["id"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
+            else {
+                continue;
+            };
+            let Some(remaining) = bucket["remaining_fraction"]
+                .as_f64()
+                .filter(|n| n.is_finite() && *n >= 0.0 && *n <= 1.0)
+            else {
+                continue;
+            };
+            let used = ((1.0 - remaining) * 100.0).clamp(0.0, 100.0);
+            let status = if remaining <= 0.0 {
+                "rejected"
+            } else if remaining <= 0.1 {
+                "allowed_warning"
+            } else {
+                "allowed"
+            };
+            windows.push(json!({
+                "id": id,
+                "usedPercent": used,
+                "status": status,
+                "windowMinutes": agy_window_minutes(bucket["window"].as_str()),
+                "resetsAt": agy_reset_ms(bucket["reset_time"].as_str()),
+            }));
+            if windows.len() >= 64 {
+                break;
+            }
+        }
+        if windows.len() >= 64 {
+            break;
+        }
+    }
+    (!windows.is_empty()).then_some(json!({"windows": windows}))
+}
 pub(super) fn cost(raw: &Value) -> Option<Value> {
     raw.as_f64()
         .filter(|n| n.is_finite() && *n >= 0.0 && *n <= MAX_SAFE as f64)
@@ -115,6 +182,39 @@ mod tests {
         assert!(codex_quota(&json!({"primary":{"usedPercent":-1}})).is_none());
         assert_eq!(cost(&json!(0)).unwrap()["amountUsd"], 0.0);
         assert!(cost(&Value::Null).is_none());
+    }
+    #[test]
+    fn agy_quota_extracts_windows_and_ignores_epoch_resets() {
+        let raw = json!({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "description": "internal account note",
+                    "groups": [{
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.6, "reset_time": "2026-12-04T04:24:32Z"},
+                            {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.05, "reset_time": "1970-01-01T00:00:00Z"},
+                            {"id": "gemini-empty", "window": "5h", "remaining_fraction": 0.0}
+                        ]
+                    }]
+                }
+            }
+        });
+        let quota = agy_quota(&raw).unwrap();
+        assert!(!quota.to_string().contains("internal account note"));
+        let windows = quota["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 3);
+        assert_eq!(windows[0]["id"], "gemini-weekly");
+        assert!((windows[0]["usedPercent"].as_f64().unwrap() - 40.0).abs() < 1e-6);
+        assert_eq!(windows[0]["windowMinutes"], 10080);
+        assert_eq!(windows[0]["status"], "allowed");
+        assert!(windows[0]["resetsAt"].as_u64().is_some());
+        assert_eq!(windows[1]["windowMinutes"], 300);
+        assert_eq!(windows[1]["status"], "allowed_warning");
+        assert!(windows[1]["resetsAt"].is_null());
+        assert_eq!(windows[2]["status"], "rejected");
     }
 }
 

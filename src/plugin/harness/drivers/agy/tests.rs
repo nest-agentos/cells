@@ -600,3 +600,68 @@ fn acp_approval_recognizes_edit_file_and_populates_context() {
         Some("shared/common/src/i18n/icons.ts")
     );
 }
+
+#[tokio::test]
+async fn metrics_queries_agy_usage_coalesces_concurrent_reads_and_keeps_last_quota_on_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = profile(root.path());
+    config.agy_stream_json = false;
+    let count_file = root.path().join("calls.txt");
+    let fail_flag = root.path().join("fail.flag");
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "-p" ] && [ "$2" = "/usage" ]; then
+  printf 'x\n' >> "{count}"
+  sleep 0.1
+  if [ -f "{fail}" ]; then
+    echo "rate limited" >&2
+    exit 1
+  fi
+  printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups":[{{"name":"Gemini Models","buckets":[{{"id":"gemini-5h","window":"5h","remaining_fraction":0.52,"reset_time":"2026-11-28T12:39:56Z"}}]}}]}}}}}}'
+  exit 0
+fi
+exit 2
+"#,
+        count = count_file.display(),
+        fail = fail_flag.display()
+    );
+    std::fs::write(&config.command, script).unwrap();
+    let agy = Agy::new(config.clone(), None);
+    let created = agy
+        .execute(
+            "harness_create",
+            &json!({"workspaceId":"project","requestId":"create"}),
+        )
+        .await
+        .unwrap();
+    let id = created["session"]["id"].as_str().unwrap();
+
+    let (first, second) = tokio::join!(
+        agy.read("harness_session_metrics", json!({"sessionId": id})),
+        agy.read("harness_session_metrics", json!({"sessionId": id})),
+    );
+    let first = first.unwrap();
+    let second = second.unwrap();
+    assert_eq!(
+        first["metrics"]["quota"]["windows"][0]["id"],
+        "gemini-5h"
+    );
+    assert_eq!(second["metrics"]["quota"]["windows"][0]["id"], "gemini-5h");
+    assert_eq!(
+        std::fs::read_to_string(&count_file).unwrap().lines().count(),
+        1
+    );
+
+    std::fs::write(&fail_flag, "1").unwrap();
+    quota::expire_cache_for_test(&config);
+    let fallback = agy
+        .read("harness_session_metrics", json!({"sessionId": id}))
+        .await
+        .unwrap();
+    assert_eq!(
+        fallback["metrics"]["quota"]["windows"][0]["id"],
+        "gemini-5h"
+    );
+    assert!(quota::worker_state_for_test(&config).0);
+    agy.drain().await;
+}
