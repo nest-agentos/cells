@@ -140,7 +140,7 @@ impl Dsh {
             "harness_respond" => {
                 interactions::respond(&client, &self.sessions, &self.events, args).await
             }
-            "harness_rename" | "harness_archive" => self.manage(&client, name, args).await,
+            "harness_rename" | "harness_archive" | "harness_delete" => self.manage(&client, name, args).await,
             _ => Err(Error::unsupported()),
         }
     }

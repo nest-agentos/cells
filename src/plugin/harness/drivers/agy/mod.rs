@@ -606,8 +606,40 @@ impl Agy {
             "harness_command" if !self.config.agy_stream_json => {
                 self.execute_command(args, dispatched).await
             }
+            "harness_delete" => {
+                *dispatched = true;
+                self.delete(args).await
+            }
             _ => Err(Error::unsupported()),
         }
+    }
+
+    async fn delete(&self, args: &Value) -> Result<Value, Error> {
+        let id = string(args, "sessionId")?;
+        let mut native_id = id.to_owned();
+        let mut removed_memory = false;
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            if let Some(session) = sessions.get(id) {
+                if session.cancel.is_some() {
+                    return Err(Error::busy());
+                }
+                if let Some(native) = &session.conversation {
+                    native_id = native.clone();
+                }
+                sessions.remove(id);
+                removed_memory = true;
+            }
+        }
+        if let Some(found) = self.native_sessions(Some(id), 1).await?.into_iter().next() {
+            self.delete_native_session(&found.id).await?;
+        } else if removed_memory && native_id != id {
+            let _ = self.delete_native_session(&native_id).await;
+        } else if !removed_memory {
+            return Err(Error::not_found("HARNESS_SESSION_NOT_FOUND"));
+        }
+        self.events.lock().unwrap().approval_grants.remove(id);
+        Ok(json!({"deletedSessionIds":[id]}))
     }
 
     fn check(&self) -> Result<(), Error> {
@@ -628,7 +660,7 @@ impl HarnessDriver for Agy {
             "capabilities":{"workingDirectory":self.config.projects,"history":true,
                 "historyWithoutUsage":true,"create":true,"resume":true,"interrupt":true,"models":true,"metrics":!self.config.agy_stream_json,
                 "interactions":!self.config.agy_stream_json,"slashCommands":!self.config.agy_stream_json,
-                "commandQueries":!self.config.agy_stream_json,"sessionChannels":self.config.projects,"attachments":[]}})
+                "commandQueries":!self.config.agy_stream_json,"sessionChannels":self.config.projects,"delete":true,"attachments":[]}})
     }
 
     fn active_sessions(&self) -> Option<usize> {

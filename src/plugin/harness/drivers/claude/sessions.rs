@@ -53,6 +53,23 @@ impl Sessions {
         let process = slot.lock().await;
         process.as_ref().filter(|p| p.alive()).cloned()
     }
+    pub async fn remove_idle(&self, id: &str) -> Result<(), Error> {
+        let slot = self.0.lock().unwrap().get(id).cloned();
+        if let Some(slot) = slot {
+            let mut guard = slot.lock().await;
+            if let Some(process) = guard.as_ref().filter(|p| p.alive()).cloned() {
+                if process.session.lock().unwrap()["activeTurnId"].is_string() {
+                    return Err(Error::busy());
+                }
+                process.close();
+                process.drain().await;
+                *guard = None;
+            }
+            drop(guard);
+            self.0.lock().unwrap().remove(id);
+        }
+        Ok(())
+    }
     pub fn live(&self) -> Vec<Arc<Process>> {
         let slots = self.0.lock().unwrap().values().cloned().collect::<Vec<_>>();
         slots

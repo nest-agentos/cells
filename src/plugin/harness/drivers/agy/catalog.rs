@@ -41,6 +41,44 @@ impl Agy {
         self.check()?;
         result
     }
+
+    pub(super) async fn delete_native_session(&self, native_id: &str) -> Result<(), Error> {
+        let config = self.config.clone();
+        let native_id = native_id.to_owned();
+        tokio::task::spawn_blocking(move || delete_from_disk(&config, &native_id))
+            .await
+            .map_err(|_| Error::internal())?
+    }
+}
+
+fn delete_from_disk(config: &ProfileConfig, native_id: &str) -> Result<(), Error> {
+    if native_id.is_empty() || native_id.contains('/') || native_id.contains('\\') || native_id == "." || native_id == ".." {
+        return Err(Error::invalid());
+    }
+    let data = config.agy_data();
+    let db_path = data.join("conversation_summaries.db");
+    if db_path.is_file() {
+        let db = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        ).map_err(|_| index_error("AGY_CATALOG_OPEN_FAILED"))?;
+        db.busy_timeout(Duration::from_millis(500)).map_err(sql_error)?;
+        db.execute(
+            "DELETE FROM conversation_summaries WHERE conversation_id = ?1",
+            rusqlite::params![native_id],
+        ).map_err(sql_error)?;
+    }
+    let brain = data.join("brain").join(native_id);
+    if brain.is_dir() {
+        let _ = std::fs::remove_dir_all(&brain);
+    }
+    let conv = data.join("conversations").join(format!("{native_id}.pb"));
+    if conv.is_file() {
+        let _ = std::fs::remove_file(&conv);
+    }
+    Ok(())
 }
 
 fn database(config: &ProfileConfig) -> Result<Option<Connection>, Error> {

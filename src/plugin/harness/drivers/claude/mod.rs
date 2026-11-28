@@ -493,8 +493,31 @@ impl Claude {
             "harness_command" => self.command(args).await,
             "harness_respond" => self.respond(args).await,
             "harness_interrupt" => self.interrupt(args).await,
+            "harness_delete" => self.delete(args).await,
             _ => Err(Error::unsupported()),
         }
+    }
+    async fn delete(&self, args: &Value) -> Result<Value, Error> {
+        let id = string(args, "sessionId")?;
+        if !history::uuid(id) {
+            return Err(Error::invalid());
+        }
+        self.sessions.remove_idle(id).await?;
+        let entry = self.catalog(None).await?.entries.into_iter().find(|e| e.session["id"] == id);
+        if let Some(entry) = entry {
+            let file = self.config.home.join(&entry.path);
+            match std::fs::remove_file(&file) {
+                Ok(()) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => return Err(Error::from(error)),
+            }
+            let dir = file.with_extension("");
+            if dir.is_dir() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+        self.events.lock().unwrap().approval_grants.remove(id);
+        Ok(json!({"deletedSessionIds":[id]}))
     }
     async fn interrupt(&self, args: &Value) -> Result<Value, Error> {
         let process = self.owned(string(args, "sessionId")?).await?;
@@ -522,7 +545,7 @@ impl HarnessDriver for Claude {
     }
     fn descriptor(&self) -> Value {
         json!({"id":self.config.id,"kind":"claude","workspaces":self.config.workspaces.iter().map(|w|json!({"id":w.id})).collect::<Vec<_>>(),"projectRuntime":self.config.projects,
-        "capabilities":{"sessionChannels":self.config.projects,"workingDirectory":self.config.projects,"metrics":true,"historyWithoutUsage":true,"models":true,"slashCommands":true,"commandQueries":true,"usage":true,"history":true,"create":true,"resume":true,"interrupt":true,"steer":true,"interactions":true,"search":true,"searchPrompts":true,"searchKeywords":true,"fork":false,"rename":false,"archive":false,"unarchive":false,"attachments":["text","image"]}})
+        "capabilities":{"sessionChannels":self.config.projects,"workingDirectory":self.config.projects,"metrics":true,"historyWithoutUsage":true,"models":true,"slashCommands":true,"commandQueries":true,"usage":true,"history":true,"create":true,"resume":true,"interrupt":true,"steer":true,"interactions":true,"search":true,"searchPrompts":true,"searchKeywords":true,"fork":false,"rename":false,"archive":false,"unarchive":false,"delete":true,"attachments":["text","image"]}})
     }
     fn read<'a>(&'a self, name: &'a str, args: Value) -> BoxFuture<'a, Result<Value, Error>> {
         Box::pin(async move {

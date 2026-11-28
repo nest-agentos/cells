@@ -182,12 +182,36 @@ impl Dsh {
         let id = string(args, "sessionId")?;
         let mut session = self.summary(client, id).await?;
         let _owned = self.sessions.lock().unwrap().get(id).cloned();
+        if name == "harness_delete" {
+            return self.delete(client, id, &mut session).await;
+        }
         if name == "harness_rename" {
             rename(client, id, &mut session, args).await?;
         } else {
             self.archive(client, id, &mut session).await?;
         }
         Ok(json!({"session":session}))
+    }
+    async fn delete(&self, client: &Client, id: &str, session: &mut Value) -> Result<Value, Error> {
+        if session["status"] == "active" {
+            return Err(Error::busy());
+        }
+        let native_deleted = client
+            .call("workspace/deleteSession", json!({"request":{"sessionId":id,"stopActivity":false}}))
+            .await
+            .is_ok();
+        if !native_deleted && session["archived"] != true {
+            let _ = self.archive(client, id, session).await;
+        }
+        if !id.contains('/') && !id.contains('\\') && id != "." && id != ".." {
+            let cache = self.config.home.join("storages/session_projcache/sessions").join(format!("{id}.json"));
+            let _ = std::fs::remove_file(&cache);
+        }
+        if let Some(live) = self.sessions.lock().unwrap().remove(id) {
+            live.stop.cancel();
+        }
+        self.events.lock().unwrap().approval_grants.remove(id);
+        Ok(json!({"deletedSessionIds":[id]}))
     }
     async fn archive(&self, client: &Client, id: &str, session: &mut Value) -> Result<(), Error> {
         if session["status"] == "active" {
