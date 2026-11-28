@@ -393,9 +393,9 @@ Codex 项目会话列表批量使用 Cells 私有的 SQLite 标题索引。节�
 
 Cells 从 `agy models` 获取当前账号的模型及可用推理等级。会话列表只读 agy 1.5 的 `conversation_summaries.db`，按授权的项目目录筛选。每次查询最多检查 10,000 条候选摘要，SQLite 的筛选和排序可能读取更多索引条目。列表分页显示匹配的摘要。
 
-Cells 通过 [headless NDJSON](https://antigravity.google/docs/cli/headless/) 创建会话、流式处理文本、续接同一原生对话和中断当前轮次。项目执行使用当前项目的目录、挂载及网络策略。续接可使用原生对话的上下文，网页显示 Cells 当前进程内记录的最近 12 轮。CLI 按自身规则处理工具权限，网页审批和附件暂未接入。
+普通 AGY 会话默认通过 [ACP](https://antigravity.google/docs/cli/acp/) 发送、流式接收和续接原生会话。Cells 继续使用项目目录、挂载和网络策略。网页读取 ACP 报告的上下文上限和占用，账户额度取决于原生接口是否提供。一次性工具审批在网页确认，取消会清除待办审批。网页显示 Cells 当前进程内记录的最近 12 轮，附件暂未接入。兼容旧版 CLI 时可在 AGY profile 设置 `agy_stream_json = true`。
 
-项目会话打开 Cells 会话通道后，驱动为本轮配置 5 个通道 MCP 工具，可读取上下文、提交请求和报告以及读取回执。凭据只写入 Cells 私有临时目录，原生账号和对话目录仍复用配置的 agy 数据目录。新一轮按会话和当前工作目录重新核对通道，进程结束后移除临时配置。常规会话沿用原 profile。
+项目会话打开 Cells 会话通道后，该轮沿用 [headless NDJSON](https://antigravity.google/docs/cli/headless/) 和现有 MCP 权限配置。驱动开放 5 个获准的通道工具，用来读取上下文、提交请求和报告以及读取回执。凭据只写入 Cells 私有临时目录。新一轮按会话和当前工作目录重新核对通道，进程结束后移除临时配置。
 
 ### Claude Code
 

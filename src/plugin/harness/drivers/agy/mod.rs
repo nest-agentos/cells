@@ -1,4 +1,5 @@
 //! Google Antigravity's headless protocol and native catalogs.
+mod acp;
 mod bindings;
 mod catalog;
 mod channel;
@@ -33,6 +34,8 @@ struct Session {
     turns: VecDeque<Value>,
     cancel: Option<CancellationToken>,
     selection: Option<Value>,
+    context: Option<Value>,
+    approval: Option<Arc<acp::Approval>>,
 }
 
 type Sessions = Arc<Mutex<BTreeMap<String, Session>>>;
@@ -102,6 +105,8 @@ impl Agy {
             turns: VecDeque::new(),
             cancel: None,
             selection: None,
+            context: None,
+            approval: None,
         });
         Ok(json!({"session":session.summary}))
     }
@@ -163,7 +168,19 @@ impl Agy {
             turns: VecDeque::new(),
             cancel: None,
             selection: None,
+            context: None,
+            approval: None,
         })
+    }
+
+    async fn metrics(&self, args: &Value) -> Result<Value, Error> {
+        let id = string(args, "sessionId")?;
+        let session = self.find_session(id).await?;
+        let mut metrics = super::metrics::empty();
+        if let Some(context) = session.context {
+            metrics["contextWindow"] = context;
+        }
+        Ok(json!({"sessionId":id,"metrics":metrics}))
     }
 
     async fn session(&self, name: &str, args: &Value) -> Result<Value, Error> {
@@ -199,13 +216,13 @@ impl Agy {
         let selection = self.select_models(args).await?;
         let admission = self.admission.lock().await;
         let target = self.target(id).await?;
-        let cwd = string(&target.summary, "cwd")?;
+        let cwd = string(&target.summary, "cwd")?.to_owned();
         let conversation = target.conversation.clone();
         let permit = process::slot()?;
         let channel = self
             .runtime
             .as_deref()
-            .map(|runtime| channel::ChannelHome::prepare(&self.config, runtime, cwd, id))
+            .map(|runtime| channel::ChannelHome::prepare(&self.config, runtime, &cwd, id))
             .transpose()?
             .flatten();
         if let Some(runtime) = &self.runtime {
@@ -215,7 +232,7 @@ impl Agy {
             id,
             turn,
             selection.as_ref(),
-            cwd,
+            &cwd,
             conversation.as_deref(),
             channel.as_ref(),
         )?;
@@ -232,20 +249,26 @@ impl Agy {
             config: self.config.clone(),
             cancel,
             child,
+            cwd,
             channel,
             runtime: self.runtime.clone(),
             sessions: self.sessions.clone(),
             events: self.events.clone(),
             accepted: Some(accepted),
+            prompt_dispatched: false,
             _permit: permit,
         };
         let trace = crate::core::trace::resume(&crate::core::trace::capture());
         self.tasks
             .spawn(crate::core::trace::scope(trace, work.run()));
         drop(admission);
-        receipt
+        if let Err((error, physical)) = receipt
             .await
-            .map_err(|_| Error::unknown("AGY_ADMISSION_UNKNOWN"))??;
+            .map_err(|_| Error::unknown("AGY_ADMISSION_UNKNOWN"))?
+        {
+            *dispatched = physical;
+            return Err(error);
+        }
         Ok(json!({"turnId":turn}))
     }
 
@@ -355,6 +378,22 @@ impl Agy {
         Ok(json!({"interrupted":true}))
     }
 
+    fn respond(&self, args: &Value) -> Result<Value, Error> {
+        let id = string(args, "nativeRequestId")?;
+        let decision = string(&args["response"], "decision")?;
+        let approval = self
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|s| s.approval.as_ref())
+            .find(|approval| approval.id == id)
+            .cloned()
+            .ok_or_else(|| Error::not_found("ENOENT"))?;
+        approval.respond(decision)?;
+        Ok(json!({}))
+    }
+
     async fn mutate(
         &self,
         name: &str,
@@ -367,6 +406,7 @@ impl Agy {
             "harness_resume" => self.session(name, args).await,
             "harness_turn" => self.turn(args, dispatched).await,
             "harness_interrupt" => self.interrupt(args),
+            "harness_respond" if !self.config.agy_stream_json => self.respond(args),
             _ => Err(Error::unsupported()),
         }
     }
@@ -387,8 +427,8 @@ impl HarnessDriver for Agy {
         json!({"id":self.config.id,"kind":"agy","projectRuntime":self.config.projects,
             "workspaces":self.config.workspaces.iter().map(|workspace|json!({"id":workspace.id})).collect::<Vec<_>>(),
             "capabilities":{"workingDirectory":self.config.projects,"history":true,
-                "historyWithoutUsage":true,"create":true,"resume":true,"interrupt":true,"models":true,
-                "interactions":false,"sessionChannels":self.config.projects,"attachments":[]}})
+                "historyWithoutUsage":true,"create":true,"resume":true,"interrupt":true,"models":true,"metrics":!self.config.agy_stream_json,
+                "interactions":!self.config.agy_stream_json,"sessionChannels":self.config.projects,"attachments":[]}})
     }
 
     fn active_sessions(&self) -> Option<usize> {
@@ -415,6 +455,9 @@ impl HarnessDriver for Agy {
             match name {
                 "harness_sessions" => self.list(&args).await,
                 "harness_session_info" | "harness_session_read" => self.session(name, &args).await,
+                "harness_session_metrics" if !self.config.agy_stream_json => {
+                    self.metrics(&args).await
+                }
                 "harness_models" => self.read_models(&args).await,
                 _ => Err(Error::unsupported()),
             }

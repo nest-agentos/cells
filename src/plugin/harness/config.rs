@@ -18,6 +18,8 @@ pub struct ProfileConfig {
     #[serde(default)]
     pub home: PathBuf,
     pub agy_home: Option<PathBuf>,
+    #[serde(default)]
+    pub agy_stream_json: bool,
     pub principal_id: Option<String>,
     #[serde(default)]
     pub projects: bool,

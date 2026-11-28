@@ -14,7 +14,7 @@ use tokio::{
 };
 
 const MAX_TEXT: usize = 64 * 1024;
-const MAX_FRAME: u64 = 2 * 1024 * 1024;
+pub(super) const MAX_FRAME: u64 = 2 * 1024 * 1024;
 const SANDBOX_KEYRING: &str = "/run/cells-agy-keyring";
 
 pub(super) fn slot() -> Result<OwnedSemaphorePermit, Error> {
@@ -82,7 +82,11 @@ pub(super) fn launch(
     selection: Option<&Value>,
     channel: Option<&channel::ChannelHome>,
 ) -> Result<Child, Error> {
-    let flags = arguments(conversation, selection, channel.map(|home| &home.settings));
+    let flags = if uses_acp(config, channel) {
+        vec!["acp".to_owned()]
+    } else {
+        arguments(conversation, selection, channel.map(|home| &home.settings))
+    };
     let socket = keyring_socket(config);
     let home = HarnessHome {
         root: config.agy_home(),
@@ -123,6 +127,10 @@ pub(super) fn launch(
                 failure("AGY_SPAWN_FAILED")
             }
         })
+}
+
+fn uses_acp(config: &ProfileConfig, channel: Option<&channel::ChannelHome>) -> bool {
+    !config.agy_stream_json && channel.is_none()
 }
 
 pub(super) fn environment(command: &mut Command, config: &ProfileConfig, isolated: bool) {
@@ -170,23 +178,30 @@ pub(super) struct Work {
     pub config: ProfileConfig,
     pub cancel: CancellationToken,
     pub child: Child,
+    pub cwd: String,
     pub channel: Option<channel::ChannelHome>,
     pub runtime: Option<Arc<ProjectRuntime>>,
     pub sessions: Sessions,
     pub events: Arc<Mutex<Events>>,
-    pub accepted: Option<tokio::sync::oneshot::Sender<Result<(), Error>>>,
+    pub accepted: Option<tokio::sync::oneshot::Sender<Result<(), (Error, bool)>>>,
+    pub prompt_dispatched: bool,
     pub _permit: OwnedSemaphorePermit,
 }
 
 #[derive(Default)]
-struct Output {
-    conversation: Option<String>,
-    response: String,
+pub(super) struct Output {
+    pub conversation: Option<String>,
+    pub response: String,
 }
 
 impl Work {
     pub async fn run(mut self) {
         let started = std::time::Instant::now();
+        let transport = if uses_acp(&self.config, self.channel.as_ref()) {
+            "acp"
+        } else {
+            "stream-json"
+        };
         let mut output = Output {
             conversation: self.conversation.clone(),
             ..Default::default()
@@ -213,7 +228,7 @@ impl Work {
             .transpose();
         let result = result.and(cleanup.map(|_| ()));
         self.finish(output, &result);
-        self.admit(result.map_err(admission_error));
+        self.admit(result);
         crate::core::events::emit(
             if result.is_ok() {
                 crate::core::events::Level::Info
@@ -222,6 +237,7 @@ impl Work {
             },
             "harness.agy.turn",
             json!({"operation":"harness_turn","operationId":self.turn,
+                "transport":transport,
                 "stage":"complete","result":if result.is_ok() {"success"} else {"failure"},
                 "code":result.err().map(|error| error.code),"elapsedMs":started.elapsed().as_millis()}),
         );
@@ -231,9 +247,15 @@ impl Work {
         let mut input = self.child.stdin.take().ok_or_else(Error::internal)?;
         let stdout = self.child.stdout.take().ok_or_else(Error::internal)?;
         let stderr = self.child.stderr.take().ok_or_else(Error::internal)?;
+        if uses_acp(&self.config, self.channel.as_ref()) {
+            let rpc = super::acp::Exchange::new(input, stdout);
+            let (result, diagnostic) = tokio::join!(rpc.turn(self, output), diagnostics(stderr));
+            return result.map_err(|error| diagnostic.map_or(error, failure));
+        }
         let message = json!({"event":"user","message":{"content":self.prompt}});
         let mut bytes = serde_json::to_vec(&message).map_err(|_| Error::internal())?;
         bytes.push(b'\n');
+        self.prompt_dispatched = true;
         let run = async {
             input
                 .write_all(&bytes)
@@ -281,13 +303,13 @@ impl Work {
             }
             if first && initialized && self.conversation.is_none() {
                 if let Some(native) = &output.conversation {
-                    self.bind(native).await;
+                    let _ = self.bind(native).await;
                 }
             }
         }
     }
 
-    async fn bind(&self, native: &str) {
+    pub(super) async fn bind(&self, native: &str) -> Result<(), Error> {
         let started = std::time::Instant::now();
         let (config, public, native) = (self.config.clone(), self.id.clone(), native.to_owned());
         let result = tokio::task::spawn_blocking(move || bindings::save(&config, &public, &native))
@@ -304,6 +326,7 @@ impl Work {
                 "result":if result.is_ok() {"success"} else {"failure"},
                 "code":result.err().map(|error|error.code),"elapsedMs":started.elapsed().as_millis()}),
         );
+        result
     }
 
     fn frame(
@@ -345,14 +368,33 @@ impl Work {
             return Ok(());
         }
         if let Some(delta) = step["text_delta"].as_str() {
-            append(&mut output.response, delta)?;
-            self.emit("item/agentMessage/delta",
-                json!({"threadId":self.id,"turnId":self.turn,"itemId":self.item_id(),"delta":delta}));
+            self.delta(output, delta)?;
         }
         Ok(())
     }
 
-    fn record_admitted_input(&self) {
+    pub(super) fn delta(&self, output: &mut Output, delta: &str) -> Result<(), Error> {
+        append(&mut output.response, delta)?;
+        self.emit(
+            "item/agentMessage/delta",
+            json!({"threadId":self.id,"turnId":self.turn,"itemId":self.item_id(),"delta":delta}),
+        );
+        Ok(())
+    }
+
+    pub(super) fn context(&self, used: &Value, size: &Value) {
+        let Some(mut metrics) = super::super::metrics::context(used, size) else {
+            return;
+        };
+        metrics["observedAt"] = json!(now());
+        if let Some(session) = self.sessions.lock().unwrap().get_mut(&self.id) {
+            session.context = Some(metrics.clone());
+        }
+        self.emit("thread/tokenUsage/updated", json!({"threadId":self.id,"turnId":self.turn,
+            "tokenUsage":{"last":{"totalTokens":metrics["usedTokens"]},"modelContextWindow":metrics["limitTokens"]}}));
+    }
+
+    pub(super) fn record_admitted_input(&self) {
         let item = self.user_item();
         {
             let mut sessions = self.sessions.lock().unwrap();
@@ -366,6 +408,13 @@ impl Work {
             "item/completed",
             json!({"threadId":self.id,"turnId":self.turn,"item":item}),
         );
+    }
+
+    pub(super) fn observe_admission(&mut self) {
+        if self.accepted.is_some() {
+            self.record_admitted_input();
+            self.admit(Ok(()));
+        }
     }
 
     async fn cleanup(&mut self, graceful: bool) -> Result<std::process::ExitStatus, Error> {
@@ -394,6 +443,9 @@ impl Work {
         };
         let mut sessions = self.sessions.lock().unwrap();
         let session = sessions.get_mut(&self.id).unwrap();
+        if let Some(approval) = session.approval.take() {
+            self.resolve_approval(&approval.id);
+        }
         session.conversation = output.conversation;
         session.summary["status"] = json!("idle");
         session.summary["activeTurnId"] = Value::Null;
@@ -415,7 +467,7 @@ impl Work {
         }
         session
             .turns
-            .push_back(json!({"id":self.turn,"status":status,"items":items}));
+            .push_back(json!({"id":self.turn,"status":status,"items":items,"error":result.as_ref().err().map(|error|json!({"code":error.code,"message":error.code}))}));
         trim_turns(&mut session.turns);
         self.complete(
             items.into_iter().skip(usize::from(admitted)),
@@ -471,7 +523,7 @@ impl Work {
         format!("{}-assistant", self.turn)
     }
 
-    fn emit(&self, method: &str, params: Value) {
+    pub(super) fn emit(&self, method: &str, params: Value) {
         let _ = self
             .events
             .lock()
@@ -479,14 +531,32 @@ impl Work {
             .push(json!({"method":method,"params":params}));
     }
 
-    fn admit(&mut self, result: Result<(), Error>) {
+    pub(super) fn resolve_approval(&self, id: &str) {
+        self.emit(
+            "serverRequest/resolved",
+            json!({"requestId":id,"threadId":self.id}),
+        );
+    }
+
+    pub(super) fn admit(&mut self, result: Result<(), Error>) {
         if let Some(accepted) = self.accepted.take() {
             if result.is_ok() && self.selection.is_some() {
                 if let Some(session) = self.sessions.lock().unwrap().get_mut(&self.id) {
                     session.selection = self.selection.clone();
                 }
             }
-            let _ = accepted.send(result);
+            let physical = self.prompt_dispatched
+                || result.is_err_and(|error| error.code == "AGY_CLEANUP_UNKNOWN");
+            let _ = accepted.send(result.map_err(|error| {
+                (
+                    if physical {
+                        admission_error(error)
+                    } else {
+                        error
+                    },
+                    physical,
+                )
+            }));
         }
     }
 }

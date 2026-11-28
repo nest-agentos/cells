@@ -9,6 +9,7 @@ principal_id = "owner"
 command = "/usr/local/bin/agy"
 home = "/home/agent/.cells-agy"
 # agy_home = "/home/USER"
+# agy_stream_json = true # Compatibility with pre-ACP CLI versions.
 projects = true
 
 # Requires execution=true, project network access and an execute grant for the principal.

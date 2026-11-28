@@ -31,7 +31,7 @@ fn profile(root: &Path) -> ProfileConfig {
     std::fs::write(&executable, PEER).unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
     let source = format!(
-        "id='agy'\nkind='agy'\ncommand={executable:?}\nhome={root:?}\n[[workspaces]]\nid='project'\npath={root:?}"
+        "id='agy'\nkind='agy'\nagy_stream_json=true\ncommand={executable:?}\nhome={root:?}\n[[workspaces]]\nid='project'\npath={root:?}"
     );
     toml::from_str(&source).unwrap()
 }
@@ -364,4 +364,108 @@ async fn agy_real_profile_metadata() {
         assert!(count > 0);
     }
     agy.drain().await;
+}
+
+const ACP_PEER: &str = r#"#!/bin/sh
+set -eu
+[ "$1" = acp ]
+session=12345678-1234-4234-8234-123456789abc
+reply() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$1"; }
+while IFS= read -r frame; do
+    id=$(printf %s "$frame" | sed -n 's/.*"id":\([0-9]*\),.*/\1/p')
+    case "$frame" in
+        *'"method":"initialize"'*) reply '{"protocolVersion":1}' ;;
+        *'"method":"session/new"'*) reply "{\"sessionId\":\"$session\"}" ;;
+        *'"method":"session/resume"'*) case "$frame" in *"\"sessionId\":\"$session\""*) ;; *) exit 2;; esac
+            reply "{\"sessionId\":\"$session\"}" ;;
+        *'"method":"session/prompt"'*)
+            case "$frame" in *denial*)
+                printf '{"jsonrpc":"2.0","id":"approval","method":"session/request_permission","params":{"sessionId":"%s"}}\n' "$session"
+                IFS= read -r permission
+                case "$permission" in *'"outcome":"cancelled"'*) ;; *) exit 2;; esac ;;
+            *approve*)
+                printf '{"jsonrpc":"2.0","id":44,"method":"session/request_permission","params":{"sessionId":"%s","toolCall":{"title":"Fixture","kind":"edit"},"options":[{"kind":"allow_once","optionId":"one"},{"kind":"allow_always","optionId":"always"}]}}\n' "$session"
+                IFS= read -r permission
+                case "$permission" in *'"optionId":"one"'*) ;; *) exit 2;; esac ;;
+            esac
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"usage_update","used":9470,"size":1048576}}}\n' "$session"
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello"}}}}\n' "$session"
+            reply '{"stopReason":"end_turn"}' ;;
+        *'"method":"session/close"'*) reply '{}' ;;
+        *) exit 2 ;;
+    esac
+done
+"#;
+
+#[tokio::test]
+async fn acp_reuses_the_bound_session_and_projects_native_context() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = profile(root.path());
+    config.agy_stream_json = false;
+    std::fs::write(&config.command, ACP_PEER).unwrap();
+    let agy = Agy::new(config, None);
+    let created = agy
+        .execute(
+            "harness_create",
+            &json!({"workspaceId":"project","requestId":"create"}),
+        )
+        .await
+        .unwrap();
+    let id = &created["session"]["id"];
+    for turn in ["first", "second", "denial", "approve"] {
+        agy.execute(
+            "harness_turn",
+            &json!({"sessionId":id,"requestId":turn,"prompt":turn}),
+        )
+        .await
+        .unwrap();
+        if turn == "approve" {
+            let native = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Some(value) = agy
+                        .sessions
+                        .lock()
+                        .unwrap()
+                        .get(id.as_str().unwrap())
+                        .and_then(|session| session.approval.as_ref())
+                        .map(|approval| approval.id.clone())
+                    {
+                        break value;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let invalid =
+                json!({"nativeRequestId":native,"response":{"decision":"acceptForSession"}});
+            assert!(agy.execute("harness_respond", &invalid).await.is_err());
+            let valid = json!({"nativeRequestId":native,"response":{"decision":"accept"}});
+            agy.execute("harness_respond", &valid).await.unwrap();
+        }
+        let expected = if turn == "denial" {
+            "failed"
+        } else {
+            "completed"
+        };
+        assert_eq!(
+            settled(&agy, id, turn).await["session"]["lastTurnResult"],
+            expected
+        );
+    }
+    let metrics = agy
+        .read("harness_session_metrics", json!({"sessionId":id}))
+        .await
+        .unwrap();
+    assert_eq!(metrics["metrics"]["contextWindow"]["usedTokens"], 9470);
+    assert_eq!(metrics["metrics"]["contextWindow"]["limitTokens"], 1048576);
+    let history = agy
+        .read("harness_session_read", json!({"sessionId":id}))
+        .await
+        .unwrap();
+    assert_eq!(history["turns"][1]["items"][1]["text"], "hello");
+    assert_eq!(
+        history["turns"][2]["error"]["code"],
+        "AGY_PERMISSION_DENIED"
+    );
 }
