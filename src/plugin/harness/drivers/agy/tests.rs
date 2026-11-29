@@ -692,6 +692,7 @@ async fn metrics_queries_agy_usage_coalesces_concurrent_reads_and_keeps_last_quo
     config.agy_stream_json = false;
     let count_file = root.path().join("calls.txt");
     let fail_flag = root.path().join("fail.flag");
+    let refresh_gate = root.path().join("refresh.gate");
     let script = format!(
         r#"#!/bin/sh
 if [ "$1" = "-p" ] && [ "$2" = "/usage" ]; then
@@ -701,13 +702,19 @@ if [ "$1" = "-p" ] && [ "$2" = "/usage" ]; then
     echo "rate limited" >&2
     exit 1
   fi
-  printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups":[{{"name":"Gemini Models","buckets":[{{"id":"gemini-5h","window":"5h","remaining_fraction":0.52,"reset_time":"2026-11-28T12:39:56Z"}}]}}]}}}}}}'
+  remaining=0.52
+  if [ -f "{gate}" ]; then
+    until [ "$(cat "{gate}")" = "open" ]; do sleep 0.02; done
+    remaining=0.25
+  fi
+  printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups":[{{"name":"Gemini Models","buckets":[{{"id":"gemini-5h","window":"5h","remaining_fraction":'"$remaining"',"reset_time":"2026-11-28T12:39:56Z"}}]}}]}}}}}}'
   exit 0
 fi
 exit 2
 "#,
         count = count_file.display(),
-        fail = fail_flag.display()
+        fail = fail_flag.display(),
+        gate = refresh_gate.display(),
     );
     std::fs::write(&config.command, script).unwrap();
     let agy = Agy::new(config.clone(), None);
@@ -735,6 +742,33 @@ exit 2
         std::fs::read_to_string(&count_file).unwrap().lines().count(),
         1
     );
+
+    std::fs::write(&refresh_gate, "closed").unwrap();
+    quota::age_cache_for_test(&config, Duration::from_secs(15));
+    let stale = tokio::time::timeout(
+        Duration::from_secs(2),
+        agy.read("harness_session_metrics", json!({"sessionId": id, "fresh":true})),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(stale["metrics"]["quota"], first["metrics"]["quota"]);
+    std::fs::write(&refresh_gate, "open").unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let next = agy
+                .read("harness_session_metrics", json!({"sessionId": id}))
+                .await
+                .unwrap();
+            if next["metrics"]["quota"]["windows"][0]["usedPercent"] == 75.0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap().lines().count(), 2);
 
     std::fs::write(&fail_flag, "1").unwrap();
     quota::expire_cache_for_test(&config);

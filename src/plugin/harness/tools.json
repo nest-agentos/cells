@@ -1535,6 +1535,10 @@
         ]
       },
       "properties": {
+        "fresh": {
+          "description": "Request an on-demand quota refresh when supported. A cached result may be returned while refresh runs.",
+          "type": "boolean"
+        },
         "profileId": {
           "description": "Authorized identifier from harness_profiles.",
           "type": "string"

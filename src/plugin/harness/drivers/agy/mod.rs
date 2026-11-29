@@ -222,7 +222,9 @@ impl Agy {
             metrics["contextWindow"] = context;
         }
         let model_id = self.session_model(&session).await;
-        let quota = self.read_quota(model_id.as_deref()).await;
+        let quota = self
+            .read_quota(model_id.as_deref(), args["fresh"].as_bool().unwrap_or(false))
+            .await;
         if let Some(value) = quota.quota {
             metrics["quota"] = value;
             if let Some(observed_at) = quota.observed_at {
@@ -659,7 +661,7 @@ impl HarnessDriver for Agy {
             "workspaces":self.config.workspaces.iter().map(|workspace|json!({"id":workspace.id})).collect::<Vec<_>>(),
             "capabilities":{"workingDirectory":self.config.projects,"history":true,
                 "historyWithoutUsage":true,"create":true,"resume":true,"interrupt":true,"models":true,"metrics":!self.config.agy_stream_json,
-                "interactions":!self.config.agy_stream_json,"slashCommands":!self.config.agy_stream_json,
+                "freshMetrics":!self.config.agy_stream_json,"interactions":!self.config.agy_stream_json,"slashCommands":!self.config.agy_stream_json,
                 "commandQueries":!self.config.agy_stream_json,"sessionChannels":self.config.projects,"delete":true,"attachments":[]}})
     }
 

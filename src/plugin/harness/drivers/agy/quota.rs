@@ -17,6 +17,7 @@ use tokio::{
 const MAX_OUTPUT: u64 = 256 * 1024;
 const QUOTA_TIMEOUT: Duration = Duration::from_secs(20);
 const QUOTA_MIN_INTERVAL: Duration = Duration::from_secs(300);
+const QUOTA_MANUAL_INTERVAL: Duration = Duration::from_secs(15);
 const QUOTA_FAILURE_COOLDOWN: Duration = Duration::from_secs(15);
 const QUOTA_IDLE_STOP: Duration = Duration::from_secs(300);
 static GLOBAL_QUOTA_SLOTS: Semaphore = Semaphore::const_new(2);
@@ -28,6 +29,7 @@ struct QuotaState {
     active_turns: usize,
     last_activity: Option<Instant>,
     worker_running: bool,
+    refresh_requested: bool,
 }
 
 struct IdentityQuota {
@@ -89,11 +91,12 @@ pub(super) fn begin_turn(config: &ProfileConfig, stop: &CancellationToken) -> Tu
 }
 
 impl Agy {
-    pub(super) async fn read_quota(&self, model_id: Option<&str>) -> QuotaOutcome {
+    pub(super) async fn read_quota(&self, model_id: Option<&str>, fresh: bool) -> QuotaOutcome {
         let slot = identity_slot(&self.config);
         let should_wait_initial = {
             let mut guard = slot.state.lock().unwrap();
             guard.last_activity = Some(Instant::now());
+            guard.refresh_requested |= fresh;
             guard.quota.is_none()
         };
         ensure_worker(&slot, &self.config, &self.stop);
@@ -101,9 +104,16 @@ impl Agy {
             if let Some(outcome) = failure_cooldown_outcome(&slot, model_id) {
                 return outcome;
             }
-            return refresh_once(&slot, &self.config, &self.stop, model_id).await;
+            return refresh_once(
+                &slot,
+                &self.config,
+                &self.stop,
+                model_id,
+                QUOTA_MIN_INTERVAL,
+            )
+            .await;
         }
-        if needs_refresh(&slot) {
+        if fresh || needs_refresh(&slot, QUOTA_MIN_INTERVAL) {
             slot.wake.notify_one();
         }
         cached_outcome(&slot, model_id)
@@ -127,12 +137,11 @@ fn ensure_worker(slot: &Arc<IdentityQuota>, config: &ProfileConfig, stop: &Cance
 
 async fn run_worker(slot: Arc<IdentityQuota>, config: ProfileConfig, stop: CancellationToken) {
     loop {
-        if is_idle(&slot) || stop.is_cancelled() {
-            slot.state.lock().unwrap().worker_running = false;
+        let Some(interval) = worker_interval(&slot, &stop) else {
             return;
-        }
-        if needs_refresh(&slot) && failure_cooldown_outcome(&slot, None).is_none() {
-            let _ = refresh_once(&slot, &config, &stop, None).await;
+        };
+        if needs_refresh(&slot, interval) && failure_cooldown_outcome(&slot, None).is_none() {
+            let _ = refresh_once(&slot, &config, &stop, None, interval).await;
         }
         tokio::select! {
             _ = stop.cancelled() => {
@@ -145,18 +154,27 @@ async fn run_worker(slot: Arc<IdentityQuota>, config: ProfileConfig, stop: Cance
     }
 }
 
-fn is_idle(slot: &IdentityQuota) -> bool {
-    let guard = slot.state.lock().unwrap();
-    guard.active_turns == 0
+fn worker_interval(slot: &IdentityQuota, stop: &CancellationToken) -> Option<Duration> {
+    let mut guard = slot.state.lock().unwrap();
+    let idle = guard.active_turns == 0
         && guard
             .last_activity
-            .is_none_or(|at| at.elapsed() >= QUOTA_IDLE_STOP)
+            .is_none_or(|at| at.elapsed() >= QUOTA_IDLE_STOP);
+    if idle || stop.is_cancelled() {
+        guard.worker_running = false;
+        return None;
+    }
+    Some(if std::mem::take(&mut guard.refresh_requested) {
+        QUOTA_MANUAL_INTERVAL
+    } else {
+        QUOTA_MIN_INTERVAL
+    })
 }
 
-fn needs_refresh(slot: &IdentityQuota) -> bool {
+fn needs_refresh(slot: &IdentityQuota, interval: Duration) -> bool {
     let guard = slot.state.lock().unwrap();
     match &guard.quota {
-        Some((_, _, fetched_at)) => fetched_at.elapsed() >= QUOTA_MIN_INTERVAL,
+        Some((_, _, fetched_at)) => fetched_at.elapsed() >= interval,
         None => true,
     }
 }
@@ -190,10 +208,11 @@ async fn refresh_once(
     config: &ProfileConfig,
     stop: &CancellationToken,
     model_id: Option<&str>,
+    interval: Duration,
 ) -> QuotaOutcome {
     // Coalesce concurrent `/usage` queries sharing the same AGY home/login identity.
     let _guard = slot.flight.lock().await;
-    if !needs_refresh(slot) {
+    if !needs_refresh(slot, interval) {
         return cached_outcome(slot, model_id);
     }
     if let Some(outcome) = failure_cooldown_outcome(slot, model_id) {
@@ -245,10 +264,15 @@ fn previous_outcome(
 
 #[cfg(test)]
 pub(super) fn expire_cache_for_test(config: &ProfileConfig) {
+    age_cache_for_test(config, QUOTA_MIN_INTERVAL);
+}
+
+#[cfg(test)]
+pub(super) fn age_cache_for_test(config: &ProfileConfig, age: Duration) {
     let slot = identity_slot(config);
     let mut guard = slot.state.lock().unwrap();
     if let Some((_, _, fetched_at)) = guard.quota.as_mut() {
-        *fetched_at -= QUOTA_MIN_INTERVAL + Duration::from_secs(1);
+        *fetched_at -= age + Duration::from_secs(1);
     }
     guard.last_failure = None;
 }

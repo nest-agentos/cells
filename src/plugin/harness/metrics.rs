@@ -342,6 +342,7 @@ pub(super) fn report(args: &Value, metrics: &Value, started: std::time::Instant)
         "harness.metrics.read",
         json!({"operation":"harness.metrics","operationId":args["requestId"].as_str().filter(|id|!id.is_empty() && id.len() <= 128 && id.bytes().all(|c|c.is_ascii_alphanumeric() || c == b'-' || c == b'_')),
             "sessionId":args["sessionId"],"stage":"read","result":if errors.is_empty(){"success"}else{"partial"},
-            "errors":errors,"contextAvailable":metrics["contextWindow"].is_object(),"quotaAvailable":metrics["quota"].is_object(),"durationMs":started.elapsed().as_millis() as u64}),
+            "errors":errors,"contextAvailable":metrics["contextWindow"].is_object(),"quotaAvailable":metrics["quota"].is_object(),
+            "freshRequested":args["fresh"].as_bool().unwrap_or(false),"durationMs":started.elapsed().as_millis() as u64}),
     );
 }

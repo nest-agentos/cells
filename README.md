@@ -553,6 +553,8 @@ Codex 的 `capabilities.steer=true` 协商 `harness_steer`：必填 sessionId、
 
 `capabilities.metrics` 协商只读 `harness_session_metrics(profileId, sessionId)`，项目授权沿 session read。Codex 从原生事件/历史提取上下文最近占用与容量，从 account/rateLimits/read 提取额度窗口和重置时间；Claude 查询 get_context_usage，并保留 rate_limit_event 和最近 result.total_cost_usd 的原生估算。返回统一 metrics，过滤账号 ID、邮箱、凭据和原始响应；查询不创建、不 resume、不发送 turn。原生费用和宿主当前价格估算均不是账单，未知数据不填零。原生控制查询有3秒边界，失败按 context/quota 分类返回局部错误。
 
+AGY ACP 节点通过 `capabilities.freshMetrics` 支持 `harness_session_metrics` 的可选 `fresh: true`。已有缓存时立即返回上次的额度和观测时间，并请求后台运行 `agy -p /usage`；下一次读取可取得新缓存。同一登录目录合并并发查询，手动刷新间隔至少 15 秒，常规后台刷新间隔为 5 分钟。失败保留上次成功值，后续读取展示具体额度错误。
+
 ### Read-only session digest
 
 `harness_session_digest` is negotiated by `capabilities.sessionDigest`. It projects explicit user text and visible assistant text without model calls, tool bodies, reasoning, or auto-loaded context. Missing user provenance is reported as `omittedUnclassified`, never guessed from text. It accepts `cursor`, `expectedRevision` and `metadataOnly`; all reads retain project authorization and revision checks. Metadata is allowlisted and omits native payloads, usage history and log paths. Older unclassified records may require manual review. The endpoint does not resume sessions or prove that an external process is idle.
@@ -603,7 +605,7 @@ Firecracker 服务的启动脚本负责创建 Codex、Claude、DSH 的原生配�
 
 Cells 0.4.7 起，Claude 适配器传递 `ANTHROPIC_*` 与 `CLAUDE_CODE_*`，DSH 适配器传递 `DEEPSEEK_*` 与 `DSH_*`，包括模型和运行选项；这些选项是否受支持仍由原生 CLI 决定。受管 home、协议事件开关等内部必要设置仍由 Cells 固定，不复制其他宿主变量。环境变量值必须是 TOML 字符串，数值也需加引号。
 
-模型凭据写入私有服务源 manifest 现有的 `[environment]` 表（例如 `/etc/nestos/firecracker/service-sources/cells-x1/service.toml`），不要提交到仓库。DSH 读取 `DEEPSEEK_API_KEY` 和可选的 `DEEPSEEK_BASE_URL`；Claude Code 读取 `ANTHROPIC_API_KEY` 或 `ANTHROPIC_AUTH_TOKEN`，以及可选的 `ANTHROPIC_BASE_URL`。不要为同一凭据同时设置两个冲突的认证变量。原生配置文件分别由各 harness 的 `home` 指定。Cells 配置的 `[[harnesses]]` 没有任意 `env` 字段；受管 DSH Web 的传输令牌由 Cells 自动生成，与模型 API key 独立。
+模型凭据写入私有服务源 manifest 现有的 `[environment]` 表（例如 `/etc/nestos/firecracker/service-sources/cell-x1/service.toml`），不要提交到仓库。DSH 读取 `DEEPSEEK_API_KEY` 和可选的 `DEEPSEEK_BASE_URL`；Claude Code 读取 `ANTHROPIC_API_KEY` 或 `ANTHROPIC_AUTH_TOKEN`，以及可选的 `ANTHROPIC_BASE_URL`。不要为同一凭据同时设置两个冲突的认证变量。原生配置文件分别由各 harness 的 `home` 指定。Cells 配置的 `[[harnesses]]` 没有任意 `env` 字段；受管 DSH Web 的传输令牌由 Cells 自动生成，与模型 API key 独立。
 
 更新服务源 manifest 后，停止服务、重新 install 同一服务源并启动服务，使新环境进入 guest；只重启 VM 不会重新导入 manifest。仅替换共享的 Cells 可执行文件时，重启 guest 加载新程序即可，无需重新安装服务源。
 
