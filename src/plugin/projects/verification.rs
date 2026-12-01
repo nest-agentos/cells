@@ -166,7 +166,7 @@ async fn run(
         &runtime.project,
         path.to_string_lossy().into_owned(),
         vec![input.into()],
-        60_000,
+        240_000,
     );
     request.epoch = epoch.clone();
     request.request_id = format!("{}{request_id}", process::VERIFICATION_REQUEST_PREFIX);
@@ -187,6 +187,9 @@ async fn run(
             }
         })?;
     let status = wait(&state, identity, &epoch, &id, initial).await?;
+    if status.state == "timed-out" {
+        return Err(Error::conflict("PROJECT_VERIFICATION_PROCESS_TIMEOUT"));
+    }
     if status.state != "exited" || status.code != Some(0) || status.truncated {
         return Err(Error::conflict("PROJECT_VERIFICATION_PROCESS_FAILED"));
     }
@@ -200,7 +203,7 @@ async fn wait(
     id: &str,
     mut status: process::Status,
 ) -> Result<process::Status, Error> {
-    let result = tokio::time::timeout(Duration::from_secs(65), async {
+    let result = tokio::time::timeout(Duration::from_secs(245), async {
         while status.state == "running" {
             tokio::time::sleep(Duration::from_millis(250)).await;
             status = process::status(state, identity, epoch, id)?;
