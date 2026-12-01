@@ -166,7 +166,7 @@ async fn run(
         &runtime.project,
         path.to_string_lossy().into_owned(),
         vec![input.into()],
-        240_000,
+        process::policy::VERIFICATION_TIMEOUT_MS,
     );
     request.epoch = epoch.clone();
     request.request_id = format!("{}{request_id}", process::VERIFICATION_REQUEST_PREFIX);
@@ -203,7 +203,9 @@ async fn wait(
     id: &str,
     mut status: process::Status,
 ) -> Result<process::Status, Error> {
-    let result = tokio::time::timeout(Duration::from_secs(245), async {
+    let watchdog =
+        Duration::from_millis(process::policy::VERIFICATION_TIMEOUT_MS) + Duration::from_secs(5);
+    let result = tokio::time::timeout(watchdog, async {
         while status.state == "running" {
             tokio::time::sleep(Duration::from_millis(250)).await;
             status = process::status(state, identity, epoch, id)?;

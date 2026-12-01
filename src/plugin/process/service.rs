@@ -110,7 +110,11 @@ fn start_authorized(
             .get_or_create(identity, &request.request_id, || {
                 // Track command lifetime without blocking unrelated file or native work.
                 let gate = match permit {Some(permit) => permit, None => admission(state,identity,&request)?};
-                let plan = policy::plan(state, identity, &request)?;
+                let plan = if force_isolation {
+                    policy::plan_verification(state, identity, &request)?
+                } else {
+                    policy::plan(state, identity, &request)?
+                };
                 let lock = match plan.writer() {
                     Some(export) => export.try_clone_root()?,
                     None => state.services.require::<crate::process::Execution>()?.root_handle()?,

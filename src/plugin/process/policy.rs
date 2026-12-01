@@ -26,6 +26,7 @@ const RUNTIME_ROOTS: &[&str] = &[
 const MAX_MOUNTS: usize = 32;
 const MAX_COMMAND_BYTES: usize = 32 * 1024;
 const MAX_TIMEOUT_MS: u64 = 300_000;
+pub(crate) const VERIFICATION_TIMEOUT_MS: u64 = 600_000;
 const MAX_VIRTUAL_PATH: usize = 4096;
 
 /// One authorized mount, already resolved to a directory capability.
@@ -60,7 +61,24 @@ impl Plan {
 
 /// Validate `request` and resolve it against the caller's authorizations.
 pub fn plan(state: &State, identity: usize, request: &Request) -> Result<Plan, Error> {
-    validate_shape(request)?;
+    plan_with_timeout(state, identity, request, MAX_TIMEOUT_MS)
+}
+
+pub(crate) fn plan_verification(
+    state: &State,
+    identity: usize,
+    request: &Request,
+) -> Result<Plan, Error> {
+    plan_with_timeout(state, identity, request, VERIFICATION_TIMEOUT_MS)
+}
+
+fn plan_with_timeout(
+    state: &State,
+    identity: usize,
+    request: &Request,
+    max_timeout_ms: u64,
+) -> Result<Plan, Error> {
+    validate_shape(request, max_timeout_ms)?;
     let mounts = validate_mounts(state, identity, &request.mounts)?;
     let cwd = resolve_cwd(&request.cwd, &mounts)?;
     let mut plan = Plan {
@@ -130,7 +148,7 @@ pub fn validate_mounts(
     Ok(mounts)
 }
 
-fn validate_shape(request: &Request) -> Result<(), Error> {
+fn validate_shape(request: &Request, max_timeout_ms: u64) -> Result<(), Error> {
     virtual_path(&request.cwd)?;
     if request.mounts.is_empty()
         || request.mounts.len() > MAX_MOUNTS
@@ -140,7 +158,7 @@ fn validate_shape(request: &Request) -> Result<(), Error> {
         || request.command.len() + request.args.iter().map(String::len).sum::<usize>()
             > MAX_COMMAND_BYTES
         || request.timeout_ms == 0
-        || request.timeout_ms > MAX_TIMEOUT_MS
+        || request.timeout_ms > max_timeout_ms
     {
         return Err(Error::invalid());
     }
@@ -274,6 +292,27 @@ mod tests {
             at: at.into(),
             access: access.into(),
         }
+    }
+
+    #[test]
+    fn verification_timeout_does_not_raise_the_regular_process_limit() {
+        let mut request = Request {
+            server_id: String::new(),
+            epoch: String::new(),
+            request_id: String::new(),
+            project_id: None,
+            project_revision: None,
+            read_only: true,
+            command: "verify".into(),
+            args: vec![],
+            cwd: "/workspace".into(),
+            mounts: vec![mount("", "/workspace", "ro")],
+            timeout_ms: VERIFICATION_TIMEOUT_MS,
+        };
+        assert!(validate_shape(&request, MAX_TIMEOUT_MS).is_err());
+        assert!(validate_shape(&request, VERIFICATION_TIMEOUT_MS).is_ok());
+        request.timeout_ms += 1;
+        assert!(validate_shape(&request, VERIFICATION_TIMEOUT_MS).is_err());
     }
 
     #[test]
