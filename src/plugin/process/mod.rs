@@ -25,6 +25,7 @@ mod subscription;
 pub use execution::{enable, Execution};
 pub use model::{Mount, Process, Registry, Request, Status};
 pub use service::{cancel, start, start_command, status};
+pub(crate) use service::{start_isolated_project_command, VERIFICATION_REQUEST_PREFIX};
 
 pub mod http;
 pub(crate) mod plugin;

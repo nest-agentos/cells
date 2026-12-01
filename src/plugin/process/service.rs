@@ -15,10 +15,13 @@ use crate::{
 };
 use std::sync::Arc;
 
+pub(crate) const VERIFICATION_REQUEST_PREFIX: &str = "verify-process-";
+
 /// Start a command, or return the record of an identical earlier request.
 pub fn start(state: &Arc<State>, identity: usize, request: Request) -> Result<Status, Error> {
+    if request.request_id.starts_with(VERIFICATION_REQUEST_PREFIX) { return Err(Error::invalid()); }
     let id: String = request.request_id.chars().take(128).collect();
-    start_authorized(state, identity, request, None).inspect_err(|error| {
+    start_authorized(state, identity, request, None, false).inspect_err(|error| {
         crate::core::events::emit(
             crate::core::events::Level::Warn,
             "process.rejected",
@@ -32,6 +35,20 @@ pub async fn start_command(
     state: &Arc<State>,
     identity: usize,
     request: Request,
+) -> Result<Status, Error> {
+    if request.request_id.starts_with(VERIFICATION_REQUEST_PREFIX) { return Err(Error::invalid()); }
+    start_command_with_boundary(state, identity, request, false).await
+}
+
+pub(crate) async fn start_isolated_project_command(
+    state: &Arc<State>, identity: usize, request: Request,
+) -> Result<Status, Error> {
+    if !request.read_only || request.project_id.is_none() || !request.request_id.starts_with(VERIFICATION_REQUEST_PREFIX) { return Err(Error::invalid()); }
+    start_command_with_boundary(state, identity, request, true).await
+}
+
+async fn start_command_with_boundary(
+    state:&Arc<State>, identity:usize, request:Request, force_isolation:bool,
 ) -> Result<Status, Error> {
     let id = request.request_id.clone();
     let kind = command_kind(&request.command);
@@ -48,7 +65,7 @@ pub async fn start_command(
             return Ok(process.status());
         }
         let permit = admission(state,identity,&request)?;
-        start_authorized(state, identity, request, Some(permit))
+        start_authorized(state, identity, request, Some(permit), force_isolation)
     }
     .await;
     result.inspect_err(|error: &Error| crate::core::events::emit(crate::core::events::Level::Warn,
@@ -84,6 +101,7 @@ fn start_authorized(
     identity: usize,
     request: Request,
     permit: Option<crate::core::gate::ExecutionPermit>,
+    force_isolation: bool,
 ) -> Result<Status, Error> {
     authorize_request(state, identity, &request)?;
     let process =
@@ -97,7 +115,8 @@ fn start_authorized(
                     Some(export) => export.try_clone_root()?,
                     None => state.services.require::<crate::process::Execution>()?.root_handle()?,
                 };
-                let prepared = if request.project_id.is_some() {
+                let prepared = if force_isolation {sandbox::assemble(&plan, lock)?}
+                else if request.project_id.is_some() {
                     {
                         let service = state.services.get::<crate::projects::ProjectService>().ok_or_else(Error::unsupported)?;
                         let project = service.get(identity, request.project_id.as_deref().ok_or_else(Error::invalid)?)?;
@@ -114,7 +133,7 @@ fn start_authorized(
                     serde_json::json!({"operation":"process.start","stage":"launch","result":"success",
                         "operationId":request.request_id,"identity":identity,"projectId":request.project_id,
                         "mountCount":plan.mounts.len(),"timeoutMs":plan.timeout_ms,
-                        "requestedReadOnly":request.read_only,"readOnlyEnforced":request.read_only&&!crate::projects::native::enabled(state),
+                        "requestedReadOnly":request.read_only,"readOnlyEnforced":request.read_only&&(force_isolation||!crate::projects::native::enabled(state)),
                         "gateMode":"shared","commandKind":command_kind(&request.command),"argumentCount":request.args.len()}));
                 // The registered task, not the HTTP waiter, owns spawn and cleanup.
                 tokio::spawn(crate::core::trace::scope(crate::core::trace::current(), runner::run(

@@ -8,6 +8,7 @@ mod descriptor;
 pub(crate) mod directory_sync;
 pub mod model;
 pub mod runtime;
+pub(crate) mod verification;
 pub(crate) mod native;
 mod search;
 pub mod service;

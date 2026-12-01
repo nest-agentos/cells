@@ -51,6 +51,9 @@ impl Codex {
     }
     pub(super) async fn commands(&self, bridge: &Bridge, args: &Value) -> Result<Value, Error> {
         let mut rows = base_commands();
+        if let Some(tool) = self.runtime.as_deref().and_then(crate::projects::verification::descriptor) {
+            rows.push(tool);
+        }
         match self.skills(bridge, args).await {
             Ok(skills) => rows.extend(skills.iter().map(|skill| skill_descriptor(skill, &skills))),
             Err(error) if error.code == "ECAPABILITY" => (),
@@ -162,6 +165,11 @@ impl Codex {
             return Err(Error::unsupported());
         }
         match name {
+            crate::projects::verification::COMMAND => {
+                let runtime = self.runtime.as_deref().ok_or_else(Error::unsupported)?;
+                let tool = descriptor["id"].as_str().ok_or_else(Error::invalid)?;
+                crate::projects::verification::execute(runtime, string(args, "requestId")?, tool, input).await
+            }
             "compact" if input.trim().is_empty() => self.compact(bridge, args).await,
             "review" => self.review(bridge, args, input).await,
             _ => Err(Error::unsupported()),

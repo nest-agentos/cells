@@ -160,6 +160,7 @@ impl ProjectRuntime {
         })
     }
     pub fn with_context(mut self,projects:Vec<Project>)->Self {self.context=projects;self}
+    pub(crate) fn identity(&self) -> usize { self.identity }
     pub fn isolated(&self)->bool {self.isolation==super::model::Isolation::Bubblewrap}
     pub fn cwd(&self) -> String {
         self.cwd.clone()
