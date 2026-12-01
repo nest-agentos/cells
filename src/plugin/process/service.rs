@@ -115,7 +115,7 @@ fn start_authorized(
                     Some(export) => export.try_clone_root()?,
                     None => state.services.require::<crate::process::Execution>()?.root_handle()?,
                 };
-                let prepared = if force_isolation {sandbox::assemble(&plan, lock)?}
+                let prepared = if force_isolation {sandbox::assemble_verification(&plan, lock)?}
                 else if request.project_id.is_some() {
                     {
                         let service = state.services.get::<crate::projects::ProjectService>().ok_or_else(Error::unsupported)?;

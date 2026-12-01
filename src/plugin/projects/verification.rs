@@ -146,9 +146,10 @@ async fn run(
     input: &str,
 ) -> Result<Value, Error> {
     let state = runtime.state()?;
-    let value: Value = serde_json::from_str(input).map_err(|_| Error::invalid())?;
+    let value: Value = serde_json::from_str(input)
+        .map_err(|_| Error::conflict("PROJECT_VERIFICATION_INPUT_INVALID"))?;
     if !valid_input(&value) {
-        return Err(Error::invalid());
+        return Err(Error::conflict("PROJECT_VERIFICATION_INPUT_INVALID"));
     }
     let (path, id) = verifier(&runtime.project.id).ok_or_else(Error::unsupported)?;
     if id != expected_tool {
@@ -172,12 +173,19 @@ async fn run(
     request.project_id = Some(runtime.project.id.clone());
     request.project_revision = Some(runtime.project.revision);
     request.read_only = true;
-    request.mounts.retain(|mount| mount.at == "/workspace");
     for mount in &mut request.mounts {
         mount.access = "ro".into();
     }
     let id = request.request_id.clone();
-    let initial = process::start_isolated_project_command(&state, identity, request).await?;
+    let initial = process::start_isolated_project_command(&state, identity, request)
+        .await
+        .map_err(|error| {
+            if error.code == "EINVAL" {
+                Error::conflict("PROJECT_VERIFICATION_PROCESS_INVALID")
+            } else {
+                error
+            }
+        })?;
     let status = wait(&state, identity, &epoch, &id, initial).await?;
     if status.state != "exited" || status.code != Some(0) || status.truncated {
         return Err(Error::conflict("PROJECT_VERIFICATION_PROCESS_FAILED"));

@@ -15,7 +15,7 @@
 
 use crate::{core::error::Error, process::policy::Plan};
 use rustix::io::{fcntl_getfd, fcntl_setfd, FdFlags};
-use std::{fs::File, os::fd::AsRawFd, process::Stdio};
+use std::{fs::File, io::{Seek, SeekFrom, Write}, os::fd::AsRawFd, process::Stdio};
 
 /// A launcher command plus the descriptors it still needs to inherit.
 pub struct Prepared {
@@ -33,6 +33,23 @@ pub fn assemble(plan: &Plan, lock: File) -> Result<Prepared, Error> {
         .command
         .args(["--chdir", &plan.cwd, "--", &plan.command])
         .args(&plan.args);
+    Ok(prepared)
+}
+pub(crate) fn assemble_verification(plan: &Plan, lock: File) -> Result<Prepared, Error> {
+    let mut prepared = mount_plan(plan, lock)?;
+    for (path, value) in [
+        ("/etc/hosts", "127.0.0.1 localhost\n::1 localhost\n"),
+        ("/etc/nsswitch.conf", "hosts: files\n"),
+    ] {
+        let mut file = tempfile::tempfile()?;
+        file.write_all(value.as_bytes())?;
+        file.seek(SeekFrom::Start(0))?;
+        prepared.command.args(["--perms", "0444", "--file"])
+            .arg(file.as_raw_fd().to_string()).arg(path);
+        prepared.directories.push(file);
+    }
+    inherit_fds(&mut prepared.command, &prepared.directories);
+    prepared.command.args(["--chdir", &plan.cwd, "--", &plan.command]).args(&plan.args);
     Ok(prepared)
 }
 pub fn mount_plan(plan: &Plan, lock: File) -> Result<Prepared, Error> {
