@@ -7,6 +7,7 @@ import sys
 import time
 
 threads = {}
+goals = {}
 turn_count = 0
 awaiting_turn = None
 policy_approval = None
@@ -94,6 +95,19 @@ for line in sys.stdin:
         for thread_id in deleted:
             threads.pop(thread_id, None)
             emit({'method': 'thread/deleted', 'params': {'threadId': thread_id}})
+    elif method == 'thread/goal/get':
+        result = {'goal': goals.get(params['threadId'])}
+    elif method == 'thread/goal/set':
+        assert params['origin'] == 'user'
+        goal = goals.setdefault(params['threadId'], {})
+        goal.update({key: params[key] for key in ('objective', 'status') if key in params})
+        result = {'goal': goal}
+        emit({'method':'thread/goal/updated','params':{'threadId':params['threadId'],'goal':goal}})
+    elif method == 'thread/goal/clear':
+        assert params['origin'] == 'user'
+        result = {'cleared': goals.pop(params['threadId'], None) is not None}
+        if result['cleared']:
+            emit({'method':'thread/goal/cleared','params':{'threadId':params['threadId']}})
     elif method == 'thread/compact/start':
         threads[params['threadId']]['compacted'] = True
         emit({'method':'turn/started','params':{'threadId':params['threadId'],'turn':{'id':'compact-turn','status':'inProgress'}}})

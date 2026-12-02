@@ -240,6 +240,44 @@ async fn codex_commands_use_native_controls_and_keep_receipts() {
 }
 
 #[tokio::test]
+async fn codex_goal_commands_keep_native_state_and_replay_receipts() {
+    let root = tempfile::tempdir().unwrap();
+    let service = service(root.path());
+    let created = mutate(&service, "harness_create", "goal-create", json!({"workspaceId":"project"})).await;
+    let id = &created["result"]["session"]["id"];
+    for (index, input, status) in [
+        (0, "cover native goals", "active"), (1, "pause", "paused"),
+        (2, "edit verify native goals", "paused"), (3, "resume", "active"),
+        (4, "clear", ""),
+    ] {
+        let request = format!("goal-{index}");
+        let args = json!({"sessionId":id,"command":"goal","arguments":input});
+        let receipt = mutate(&service, "harness_command", &request, args.clone()).await;
+        assert_eq!(receipt["outcome"], "committed");
+        let output: Value = serde_json::from_str(receipt["result"]["output"].as_str().unwrap()).unwrap();
+        if status.is_empty() {
+            assert_eq!(output["cleared"], true);
+        } else {
+            assert_eq!(output["goal"]["status"], status);
+        }
+        assert_eq!(receipt, mutate(&service, "harness_command", &request, args).await);
+    }
+    let result = service.call("harness_query", json!({"profileId":"codex","sessionId":id,
+        "command":"goal:status","requestId":"goal-read"})).await.unwrap();
+    let output: Value = serde_json::from_str(result["output"].as_str().unwrap()).unwrap();
+    assert_eq!(output, json!({"goal":null}));
+    let invalid = mutate(&service, "harness_command", "goal-invalid",
+        json!({"sessionId":id,"command":"goal","arguments":"edit"})).await;
+    assert_eq!(invalid["outcome"], "not-committed");
+    let snapshot = event_support::snapshot(&service, json!({"profileId":"codex"})).await.unwrap();
+    let rows = snapshot["events"].as_array().unwrap();
+    assert!(rows.iter().any(|row| row["message"]["method"] == "thread/goal/updated"
+        && row["message"]["params"]["goal"]["objective"] == "verify native goals"));
+    assert!(rows.iter().any(|row| row["message"]["method"] == "thread/goal/cleared"));
+    service.close().await;
+}
+
+#[tokio::test]
 async fn codex_queries_expose_runtime_identity_and_reject_stale_command_bindings() {
     let root = tempfile::tempdir().unwrap();
     let service = service(root.path());

@@ -38,6 +38,8 @@ fn base_commands() -> Vec<Value> {
         descriptors::query("skills", "Read available skills"),
         descriptors::query("permissions", "Read this session's approval state"),
         approval_policy::reset_command(),
+        descriptors::query("goal:status", "Read this session's Codex goal"),
+        json!({"name":"goal","description":"Manage this session's Codex goal","argumentHint":"[objective | edit <objective> | pause | resume | clear]","kind":"action"}),
     ]
 }
 
@@ -117,6 +119,7 @@ impl Codex {
                 status["reset"] = json!("/permissions:reset");
                 status
             }
+            "goal:status" => self.read_goal(bridge, args).await?,
             "models" => self.models(bridge, args).await?,
             "skills" => json!(self
                 .skills(bridge, args)
@@ -149,6 +152,9 @@ impl Codex {
         if let Some(result) = self.query_command(bridge, args, name).await? {
             return Ok(result);
         }
+        if name == "goal" {
+            return self.goal(bridge, args).await;
+        }
         let id = string(args, "sessionId")?;
         self.require_owned(id).await?;
         if name == "permissions:reset" {
@@ -175,6 +181,32 @@ impl Codex {
             _ => Err(Error::unsupported()),
         }
     }
+    async fn read_goal(&self, bridge: &Bridge, args: &Value) -> Result<Value, Error> {
+        let id = string(args, "sessionId")?;
+        self.summary(bridge, id).await?;
+        bridge.call("thread/goal/get", json!({"threadId":id})).await
+    }
+
+    async fn goal(&self, bridge: &Bridge, args: &Value) -> Result<Value, Error> {
+        let id = string(args, "sessionId")?;
+        let input = descriptors::arguments(args)?.trim();
+        if args.get("selection").is_some() {
+            return Err(Error::invalid());
+        }
+        if input.is_empty() {
+            return descriptors::result(args, self.read_goal(bridge, args).await?);
+        }
+        self.require_owned(id).await?;
+        let (method, params) = goal_mutation(id, input)?;
+        if self.runtime.is_some() && method == "thread/goal/set" && params["status"] != "paused" {
+            return Err(Error::conflict("HARNESS_PROJECT_GOAL_CONTINUATION_UNAVAILABLE"));
+        }
+        let result = bridge.call(method, params).await?;
+        let mut output_args = args.clone();
+        output_args.as_object_mut().unwrap().remove("arguments");
+        descriptors::result(&output_args, result)
+    }
+
     async fn compact(&self, bridge: &Bridge, args: &Value) -> Result<Value, Error> {
         let id = string(args, "sessionId")?;
         let operation = string(args, "requestId")?;
@@ -251,4 +283,23 @@ impl Codex {
         }
         Ok(json!({"turnId":turn}))
     }
+}
+
+fn goal_mutation(id: &str, input: &str) -> Result<(&'static str, Value), Error> {
+    let mut params = json!({"threadId":id,"origin":"user"});
+    match input.to_ascii_lowercase().as_str() {
+        "clear" => return Ok(("thread/goal/clear", params)),
+        "pause" => params["status"] = json!("paused"),
+        "resume" => params["status"] = json!("active"),
+        "edit" => return Err(Error::invalid()),
+        _ => {
+            if let Some(objective) = input.strip_prefix("edit ") {
+                params["objective"] = json!(objective.trim());
+            } else {
+                params["objective"] = json!(input);
+                params["status"] = json!("active");
+            }
+        }
+    }
+    Ok(("thread/goal/set", params))
 }

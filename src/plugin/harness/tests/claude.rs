@@ -469,6 +469,13 @@ async fn native_command_catalog_and_dispatch_are_session_scoped_and_receipted() 
             .to_string()
             .contains("/verify tests")
     );
+    assert!(rows.iter().any(|row| row["name"] == "goal"));
+    let goal = mutate(&service, "harness_command", "goal-once",
+        json!({"sessionId":id,"command":"goal","arguments":"verify native commands"})).await;
+    assert_eq!(goal["outcome"], "committed");
+    idle(&service, id).await;
+    assert!(call(&service, "harness_session_read", json!({"sessionId":id}))
+        .await.to_string().contains("/goal verify native commands"));
     let compact = mutate(
         &service,
         "harness_command",

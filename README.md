@@ -532,6 +532,10 @@ Command results may carry `status: running|completed`. Asynchronous compact work
 - Claude: preserve compact boundaries, local command output and `session_state_changed` events enabled by `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1`. `/session:models`, `/session:mcp`, `/session:context` query supported SDK controls; unavailable controls return a capability error instead of becoming prompts.
 - DSH: use `commands/list` only while an authorized observation is attached and pinned, then call `commands/execute` for native serial commands. Native discovery can resume an Agent. Cold and archived sessions expose adapter-owned queries with `observation: {complete: false, code}`. An attached session can reset its Cells approval grants with `/permissions:reset`, including during native catalog conflicts. Those conflicts also retain the adapter-owned queries. Native command/run and command/done records retain their command identity in history. `/session:models` queries the model catalog. Native descriptors lacking explicit query semantics remain serial; command names alone never grant concurrent execution.
 
+Codex exposes `/goal:status` as a read-only query. `/goal` displays the current goal. `/goal <objective>`, `/goal edit <objective>`, `/goal pause`, `/goal resume`, and `/goal clear` use the App Server goal RPCs on a controlled session. Project-scoped Codex sessions currently allow inspection, pause, and clear. Starting, editing, or resuming a goal there returns `HARNESS_PROJECT_GOAL_CONTINUATION_UNAVAILABLE` because native continuation can start a new turn after Cells releases the project activity lease.
+
+Claude, DSH, and AGY ACP expose `/goal` when their native session catalog advertises it. Arguments and completion follow the native SDK, DSH command API, or ACP session respectively. AGY keeps the discovered catalog scoped to the session and learns it during ACP exchanges. The AGY stream-JSON transport has no slash command catalog.
+
 Adding another harness uses its driver-owned catalog and dispatch; the gateway and UI do not maintain a global list of command names.
 
 

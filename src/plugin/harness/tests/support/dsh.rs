@@ -238,7 +238,8 @@ async fn rpc(
     }
     let value = match endpoint.as_str() {
         "commands/list" => {
-            json!([{"name":"compact","description":"Compact DSH context","input":{"hint":"[focus]"}}])
+            json!([{"name":"compact","description":"Compact DSH context","input":{"hint":"[focus]"}},
+                {"name":"goal","description":"Set the native goal","input":{"hint":"objective"}}])
         }
         "commands/execute" => {
             assert!(state

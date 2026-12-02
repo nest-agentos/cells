@@ -12,6 +12,7 @@ pub(super) struct Exchange {
     line: Vec<u8>,
     id: u64,
     denied: bool,
+    pending_commands: Option<Value>,
 }
 
 impl Exchange {
@@ -22,6 +23,7 @@ impl Exchange {
             line: Vec::new(),
             id: 0,
             denied: false,
+            pending_commands: None,
         }
     }
 
@@ -33,6 +35,9 @@ impl Exchange {
         let session = tokio::time::timeout(Duration::from_secs(20), self.prepare(work, output))
             .await
             .map_err(|_| process::failure("AGY_ACP_SETUP_TIMEOUT"))??;
+        if let Some(params) = self.pending_commands.take().filter(|params| params["sessionId"] == session) {
+            work.update_commands(&params["update"]["availableCommands"]);
+        }
         let params = json!({"sessionId":session,"prompt":[{"type":"text","text":work.prompt}]});
         work.activity.progress();
         work.prompt_dispatched = true;
@@ -205,6 +210,8 @@ impl Exchange {
             Some("session/update") => {
                 if let Some((session, work, output)) = turn {
                     update(&frame["params"], session, work, output)?;
+                } else if frame["params"]["update"]["sessionUpdate"] == "available_commands_update" {
+                    self.pending_commands = Some(frame["params"].clone());
                 }
             }
             Some("session/request_permission") if !frame["id"].is_null() => {

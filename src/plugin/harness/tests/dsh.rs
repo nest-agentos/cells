@@ -214,6 +214,24 @@ async fn native_slash_commands_are_discovered_and_executed_without_prompting() {
 }
 
 #[tokio::test]
+async fn discovered_dsh_goal_uses_native_command_dispatch() {
+    let root = tempfile::tempdir().unwrap();
+    let host = fixture::Host::new(root.path()).await;
+    let service = service(root.path(), &host.url);
+    mutate(&service, "harness_resume", "resume-goal", json!({"sessionId":"existing"})).await;
+    let result = mutate(&service, "harness_command", "goal-once", json!({
+        "sessionId":"existing","command":"goal","arguments":"verify native commands"
+    })).await;
+    assert_eq!(result["outcome"], "committed");
+    let calls = host.state.calls.lock().unwrap();
+    assert!(calls.iter().any(|call| call["method"] == "commands/execute"
+        && call["payload"]["args"]["line"] == "/goal verify native commands"));
+    assert!(!calls.iter().any(|call| call["method"] == "session/prompt"));
+    drop(calls);
+    service.close().await;
+}
+
+#[tokio::test]
 async fn dsh_status_queries_do_not_adopt_or_prompt_an_external_running_session() {
     let root = tempfile::tempdir().unwrap();
     let host = fixture::Host::new(root.path()).await;

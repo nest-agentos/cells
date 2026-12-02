@@ -41,6 +41,7 @@ struct Session {
     active_selection: Option<Value>,
     context: Option<Value>,
     approval: Option<Arc<acp_approval::Approval>>,
+    commands: Vec<Value>,
     read_grants: BTreeMap<[u8; 32], u64>,
 }
 
@@ -58,7 +59,6 @@ pub struct Agy {
     sessions: Sessions,
     models: tokio::sync::Mutex<models::Catalog>,
     events: Arc<Mutex<Events>>,
-    commands: Arc<Mutex<Vec<Value>>>,
     admission: tokio::sync::Mutex<()>,
     stop: CancellationToken,
     tasks: tokio_util::task::TaskTracker,
@@ -78,7 +78,6 @@ impl Agy {
             config,
             runtime,
             events: Arc::new(Mutex::new(events)),
-            commands: Arc::default(),
             sessions: Arc::default(),
             models: Default::default(),
             admission: Default::default(),
@@ -122,6 +121,7 @@ impl Agy {
             active_selection: None,
             context: None,
             approval: None,
+            commands: Vec::new(),
             read_grants: Default::default(),
         });
         Ok(json!({"session":session.summary}))
@@ -187,6 +187,7 @@ impl Agy {
             active_selection: None,
             context: None,
             approval: None,
+            commands: Vec::new(),
             read_grants: Default::default(),
         })
     }
@@ -341,7 +342,6 @@ impl Agy {
             runtime: self.runtime.clone(),
             sessions: self.sessions.clone(),
             events: self.events.clone(),
-            commands: self.commands.clone(),
             accepted: Some(accepted),
             prompt_dispatched: false,
             activity: activity::TurnActivity::new(),
@@ -499,7 +499,7 @@ impl Agy {
         Ok(json!({}))
     }
 
-    fn command_catalog(&self) -> Value {
+    fn command_catalog(&self, id: Option<&str>) -> Value {
         use super::{approval_policy, commands};
         const RESERVED: &[&str] = &[
             "clear",
@@ -517,11 +517,11 @@ impl Agy {
             "status",
             "session:status",
         ];
-        let mut rows = self
-            .commands
-            .lock()
-            .unwrap()
-            .iter()
+        let sessions = self.sessions.lock().unwrap();
+        let mut rows = id
+            .and_then(|id| sessions.get(id))
+            .into_iter()
+            .flat_map(|session| &session.commands)
             .filter(|row| !RESERVED.contains(&row["name"].as_str().unwrap_or("")))
             .cloned()
             .collect::<Vec<_>>();
@@ -535,12 +535,12 @@ impl Agy {
         if let Some(id) = args["sessionId"].as_str() {
             self.find_session(id).await?;
         }
-        Ok(self.command_catalog())
+        Ok(self.command_catalog(args["sessionId"].as_str()))
     }
 
     async fn query_command(&self, args: &Value) -> Result<Value, Error> {
         use super::{approval_policy, commands};
-        let catalog = self.command_catalog();
+        let catalog = self.command_catalog(args["sessionId"].as_str());
         let name = commands::verify_query(args, &catalog)?;
         let id = string(args, "sessionId")?;
         let session = self.find_session(id).await?;
@@ -559,7 +559,7 @@ impl Agy {
     async fn execute_command(&self, args: &Value, dispatched: &mut bool) -> Result<Value, Error> {
         use super::{approval_policy, commands};
         let name = string(args, "command")?;
-        let catalog = self.command_catalog();
+        let catalog = self.command_catalog(args["sessionId"].as_str());
         let descriptor = catalog["commands"]
             .as_array()
             .and_then(|rows| rows.iter().find(|row| row["name"] == name))

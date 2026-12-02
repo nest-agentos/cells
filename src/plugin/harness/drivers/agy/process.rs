@@ -184,7 +184,6 @@ pub(super) struct Work {
     pub runtime: Option<Arc<ProjectRuntime>>,
     pub sessions: Sessions,
     pub events: Arc<Mutex<Events>>,
-    pub commands: Arc<Mutex<Vec<Value>>>,
     pub accepted: Option<tokio::sync::oneshot::Sender<Result<(), (Error, bool)>>>,
     pub prompt_dispatched: bool,
     pub(super) activity: super::activity::TurnActivity,
@@ -704,6 +703,7 @@ impl Work {
         };
         let rows = entries
             .iter()
+            .take(252)
             .filter_map(|entry| {
                 let name = entry.as_str().or(entry["name"].as_str())?.trim_start_matches('/');
                 if name.is_empty() {
@@ -722,7 +722,9 @@ impl Work {
                 }))
             })
             .collect::<Vec<_>>();
-        *self.commands.lock().unwrap() = rows;
+        if let Some(session) = self.sessions.lock().unwrap().get_mut(&self.id) {
+            session.commands = crate::harness::commands::normalize(&json!(rows)).as_array().cloned().unwrap_or_default();
+        }
     }
 
     pub(super) fn admit(&mut self, result: Result<(), Error>) {

@@ -923,11 +923,12 @@ while IFS= read -r frame; do
   id=$(printf %s "$frame" | sed -n 's/.*"id":\([0-9]*\),.*/\1/p')
   case "$frame" in
     *'"method":"initialize"'*) reply '{{"protocolVersion":1}}' ;;
-    *'"method":"session/new"'*) reply "{{\"sessionId\":\"$session\",\"configOptions\":[]}}" ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"available_commands_update","availableCommands":[{{"name":"compact","description":"Compact context","input":{{"hint":"focus"}}}},{{"name":"goal","input":{{"hint":"objective"}}}},{{"name":"clear","description":"Clear screen"}},{{"name":"usage","description":"Show usage"}}]}}}}}}\n' "$session"
+      reply "{{\"sessionId\":\"$session\",\"configOptions\":[]}}" ;;
     *'"method":"session/resume"'*) reply "{{\"sessionId\":\"$session\",\"configOptions\":[]}}" ;;
     *'"method":"session/prompt"'*)
       printf '%s\n' "$frame" >> "{prompts_file}"
-      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"available_commands_update","availableCommands":[{{"name":"compact","description":"Compact context","input":{{"hint":"focus"}}}},{{"name":"clear","description":"Clear screen"}},{{"name":"usage","description":"Show usage"}}]}}}}}}\n' "$session"
       printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"done"}}}}}}}}\n' "$session"
       reply '{{"stopReason":"end_turn"}}' ;;
     *'"method":"session/close"'*) reply '{{}}' ;;
@@ -957,6 +958,12 @@ done
     let commands = catalog["commands"].as_array().unwrap();
     let names: Vec<_> = commands.iter().map(|c| c["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"compact"));
+    assert!(names.contains(&"goal"));
+    let other = agy.execute("harness_create", &json!({"workspaceId":"project","requestId":"other"}))
+        .await.unwrap();
+    let other_catalog = agy.read("harness_commands", json!({"sessionId":other["session"]["id"]}))
+        .await.unwrap();
+    assert!(!other_catalog["commands"].as_array().unwrap().iter().any(|row| row["name"] == "goal"));
     assert!(names.contains(&"permissions"));
     assert!(names.contains(&"permissions:reset"));
     assert!(names.contains(&"status"));
@@ -976,13 +983,13 @@ done
 
     agy.execute(
         "harness_command",
-        &json!({"sessionId":id,"command":"compact","arguments":"recent","requestId":"t2"}),
+        &json!({"sessionId":id,"command":"goal","arguments":"verify native commands","requestId":"t2"}),
     )
     .await
     .unwrap();
     assert_eq!(settled(&agy, &json!(id), "t2").await["session"]["lastTurnResult"], "completed");
     let prompts = std::fs::read_to_string(&prompts_file).unwrap();
-    assert!(prompts.contains("/compact recent"));
+    assert!(prompts.contains("/goal verify native commands"));
 
     assert!(agy
         .execute("harness_command", &json!({"sessionId":id,"command":"unknown","requestId":"t3"}))

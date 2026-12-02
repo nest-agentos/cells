@@ -29,7 +29,7 @@ for line in sys.stdin:
   request=value['request']
   if request['subtype']=='set_model':model=request['model']
   if request['subtype']=='apply_flag_settings':effort=request['settings']['effortLevel']
-  emit({'type':'control_response','response':{'subtype':'success','request_id':value['request_id'],'response':{'models':[{'value':'fixture-model','displayName':'Fixture model','supportsEffort':True,'supportedEffortLevels':['low','high']}], 'commands':[{'name':'compact','description':'Compact native history','argumentHint':'[focus]','aliases':['condense']}, {'name':'team:verify','description':'Verify this project','argumentHint':'[scope]','aliases':['verify']}]} if request['subtype']=='initialize' else {'totalTokens':1234,'maxTokens':200000} if request['subtype']=='get_context_usage' else {}}})
+  emit({'type':'control_response','response':{'subtype':'success','request_id':value['request_id'],'response':{'models':[{'value':'fixture-model','displayName':'Fixture model','supportsEffort':True,'supportedEffortLevels':['low','high']}], 'commands':[{'name':'goal','argumentHint':'[condition|clear]'}, {'name':'compact','description':'Compact native history','argumentHint':'[focus]','aliases':['condense']}, {'name':'team:verify','description':'Verify this project','argumentHint':'[scope]','aliases':['verify']}]} if request['subtype']=='initialize' else {'totalTokens':1234,'maxTokens':200000} if request['subtype']=='get_context_usage' else {}}})
   if request['subtype']=='interrupt':
    if deferred_user is not None:
     emit(deferred_user);deferred_user=None

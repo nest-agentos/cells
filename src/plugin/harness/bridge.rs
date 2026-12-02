@@ -454,6 +454,7 @@ fn dispatch(message: Value, pending: &PendingCalls, events: &Mutex<Events>) -> R
                     | "thread/unarchive"
                     | "thread/delete"
                     | "turn/start" | "turn/interrupt" | "thread/compact/start" | "review/start"
+                    | "thread/goal/get" | "thread/goal/set" | "thread/goal/clear"
             ) {
                 crate::core::events::emit(
                     crate::core::events::Level::Info,
@@ -485,6 +486,9 @@ fn native_result_fields(reply: &Pending, details: Value) -> Value {
 }
 
 fn native_error(error: &Value) -> Error {
+    if error["message"] == "goals feature is disabled" {
+        return Error::conflict("HARNESS_CODEX_GOALS_DISABLED");
+    }
     if error["message"].as_str().is_some_and(|message|message.contains("required MCP servers failed")||message.contains("required mcp servers failed")) {
         return Error::conflict("HARNESS_MCP_INIT_FAILED");
     }
