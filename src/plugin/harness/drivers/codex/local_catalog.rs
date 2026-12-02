@@ -15,6 +15,38 @@ fn database(home: &Path) -> Result<Option<PathBuf>, Error> {
     }
     Ok(candidates.into_iter().max_by_key(|(version,_)|*version).map(|(_,path)|path))
 }
+fn open(path: PathBuf) -> Result<Connection, Error> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(schema_error)?;
+    db.busy_timeout(std::time::Duration::from_millis(250)).map_err(schema_error)?;
+    Ok(db)
+}
+
+fn columns(db: &Connection) -> Result<Vec<String>, Error> {
+    db.prepare("PRAGMA table_info(threads)").map_err(schema_error)?
+        .query_map([], |row| row.get(1)).map_err(schema_error)?
+        .collect::<Result<_, _>>().map_err(schema_error)
+}
+
+pub(super) fn parents(config: &ProfileConfig, db: Option<&Connection>, ids: &[&str]) -> Result<Vec<Value>, Error> {
+    let owned;
+    let db = match db {
+        Some(db) => db,
+        None => {
+            let Some(path) = database(&config.home)? else { return Ok(Vec::new()); };
+            owned = open(path)?;
+            &owned
+        }
+    };
+    let name = if columns(db)?.iter().any(|column| column == "name") { "name" } else { "NULL" };
+    let sql = format!("SELECT id,cwd,{name},title FROM threads WHERE id IN (SELECT value FROM json_each(?1))");
+    let mut query = db.prepare(&sql).map_err(schema_error)?;
+    let rows = query.query_map([json!(ids).to_string()], |row| {
+        Ok(json!({"id":row.get::<_,String>(0)?,"cwd":row.get::<_,String>(1)?,
+            "name":row.get::<_,Option<String>>(2)?,"preview":row.get::<_,Option<String>>(3)?}))
+    }).map_err(schema_error)?;
+    rows.collect::<Result<_, _>>().map_err(schema_error)
+}
+
 fn roots(config: &ProfileConfig, runtime: Option<&crate::projects::runtime::ProjectRuntime>) -> Result<Vec<String>,Error> {
     if let Some(runtime)=runtime {
         return Ok(vec![runtime.cwd(),crate::projects::native::root(runtime.state()?.as_ref(),&runtime.project)?]);
@@ -24,20 +56,25 @@ fn roots(config: &ProfileConfig, runtime: Option<&crate::projects::runtime::Proj
 fn schema_error(_: impl std::fmt::Display) -> Error {Error::conflict("CODEX_LOCAL_CATALOG_UNAVAILABLE")}
 fn scan(config: &ProfileConfig, runtime: Option<&crate::projects::runtime::ProjectRuntime>, args: &Value) -> Result<Option<Vec<Value>>,Error> {
     let Some(path)=database(&config.home)? else {return Ok(None)};
-    let db=Connection::open_with_flags(path,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NO_MUTEX|OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(schema_error)?;
-    db.busy_timeout(std::time::Duration::from_millis(250)).map_err(schema_error)?;
+    let db = open(path)?;
     let limit=args["limit"].as_u64().unwrap_or(100).clamp(1,100);
     let offset=args["cursor"].as_str().map(|s|s.parse::<u32>().map_err(|_|Error::invalid())).transpose()?.unwrap_or(0);
-    let named=db.prepare("PRAGMA table_info(threads)").map_err(schema_error)?.query_map([],|row|row.get::<_,String>(1)).map_err(schema_error)?.collect::<Result<Vec<_>,_>>().map_err(schema_error)?.iter().any(|name|name=="name");
-    let name=if named {"name"} else {"NULL"};
-    let sql=format!("SELECT id,rollout_path,cwd,{name},title,created_at,updated_at,archived FROM threads WHERE archived=?1 AND EXISTS(SELECT 1 FROM json_each(?2) WHERE cwd=value OR substr(cwd,1,length(value)+1)=value||'/') ORDER BY updated_at DESC,id LIMIT ?3 OFFSET ?4");
+    let columns = columns(&db)?;
+    let name = if columns.iter().any(|column| column == "name") { "name" } else { "NULL" };
+    let source = if columns.iter().any(|column| column == "source") { "source" } else { "NULL" };
+    let sql=format!("SELECT id,rollout_path,cwd,{name},title,created_at,updated_at,archived,{source} FROM threads WHERE archived=?1 AND EXISTS(SELECT 1 FROM json_each(?2) WHERE cwd=value OR substr(cwd,1,length(value)+1)=value||'/') ORDER BY updated_at DESC,id LIMIT ?3 OFFSET ?4");
     let mut query=db.prepare(&sql).map_err(schema_error)?;
     let rows=query.query_map(rusqlite::params![args["archived"].as_bool().unwrap_or(false),json!(roots(config,runtime)?).to_string(),limit+1,offset],|row|{
         Ok(json!({"id":row.get::<_,String>(0)?,"path":row.get::<_,String>(1)?,"cwd":row.get::<_,String>(2)?,"name":row.get::<_,Option<String>>(3)?,"preview":row.get::<_,Option<String>>(4)?,
-            "createdAt":row.get::<_,i64>(5)?,"updatedAt":row.get::<_,i64>(6)?,"archived":row.get::<_,bool>(7)?,"status":{"type":"notLoaded"}}))
+            "createdAt":row.get::<_,i64>(5)?,"updatedAt":row.get::<_,i64>(6)?,"archived":row.get::<_,bool>(7)?,"status":{"type":"notLoaded"},
+            "source":row.get::<_,Option<String>>(8)?.and_then(|source|serde_json::from_str::<Value>(&source).ok())}))
     }).map_err(schema_error)?;
     let mut rows = rows.map(|row|row.map_err(schema_error)).collect::<Result<Vec<_>,_>>()?;
     super::titles::decorate(&config.home, &mut rows);
+    super::subagents::decorate(config, runtime, Some(&db), &mut rows);
+    for row in &mut rows {
+        if let Some(fields) = row.as_object_mut() { fields.remove("source"); }
+    }
     Ok(Some(rows))
 }
 impl Codex {
@@ -129,6 +166,39 @@ mod tests {
         let page = codex.local_sessions(&json!({"limit": 1})).await.unwrap().unwrap();
         assert_eq!(page["sessions"][0]["title"], "Saved conversation");
         assert_eq!(db.query_row("SELECT title FROM threads", [], |row| row.get::<_, String>(0)).unwrap(), "## system");
+        assert!(codex.bridge.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn subagents_resolve_off_page_parents_with_authorization_and_persist_lineage() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let db = Connection::open(home.path().join("state_5.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT,cwd TEXT,name TEXT,title TEXT,created_at INTEGER,updated_at INTEGER,archived INTEGER,source TEXT);").unwrap();
+        for (id, cwd) in [("parent", work.path()), ("private", outside.path())] {
+            db.execute("INSERT INTO threads VALUES(?1,'missing.jsonl',?2,'Parent','',1,1,1,'cli')",
+                rusqlite::params![id, cwd.to_str().unwrap()]).unwrap();
+        }
+        let spawn = |parent| json!({"thread_spawn":{"parent_thread_id":parent,"agent_nickname":"Hooke"}});
+        for (id, parent) in [("child", "parent"), ("other", "private")] {
+            let source = json!({"subagent":spawn(parent)}).to_string();
+            db.execute("INSERT INTO threads VALUES(?1,'missing.jsonl',?2,NULL,'',1,2,0,?3)",
+                rusqlite::params![id, work.path().to_str().unwrap(), source]).unwrap();
+        }
+        let config: ProfileConfig = toml::from_str(&format!(
+            "id='codex'\nkind='codex'\ncommand='/bin/false'\nhome={:?}\n[[workspaces]]\nid='p'\npath={:?}", home.path(), work.path())).unwrap();
+        let codex = Codex::new(config);
+        let page = codex.local_sessions(&json!({"limit":2})).await.unwrap().unwrap();
+        assert_eq!(page["sessions"][0]["subagent"], json!({"parentSessionId":"parent","nickname":"Hooke","parentTitle":"Parent"}));
+        assert!(page["sessions"][0]["parentSessionId"].is_null());
+        assert!(page["sessions"][1]["subagent"]["parentTitle"].is_null());
+        let index = Connection::open(home.path().join(".cells-session-titles.sqlite")).unwrap();
+        let saved: String = index.query_row("SELECT parent_id FROM subagents WHERE id='child'", [], |row| row.get(0)).unwrap();
+        assert_eq!(saved, "parent");
+        super::super::titles::renamed(home.path(), "parent", "Renamed parent", 0);
+        let detail = codex.decorate_subagents(&[json!({"id":"child","parentThreadId":"parent","agentNickname":"Hooke"})]).await;
+        assert_eq!(codex.session(&detail[0])["subagent"]["parentTitle"], "Renamed parent");
         assert!(codex.bridge.lock().await.is_none());
     }
 

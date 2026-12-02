@@ -185,6 +185,7 @@ max_total_bytes = 134217728
 
 - debug：文件变更/命令准入；info：启动就绪、变更提交、命令启动与成功结束、取消和关闭。
 - warn/error：认证拒绝、HTTP 错误、命令非零退出、超时、启动或清理失败；保留操作/请求 ID、状态和退出码。
+- Codex 子代理按原生派生关系投影 `subagent.parentSessionId`、`nickname` 和授权范围内的当前 `parentTitle`。列表只批量按 ID 读取父会话摘要，详情复用相同解析；标题搜索也匹配父标题和昵称。私有 `.cells-session-titles.sqlite` 随读取增量建立子会话到父会话的索引，旧索引自动建表。父标题从原生目录及标题索引实时读取，原生名称和分叉关系保持独立。
 - 原生 Codex RPC 失败输出 `harness.native.failed`：method、rpcCode、稳定 code、durationMs，以及 sessionId、profileId、projectId、ownerId、processId、childPid、nativeRpcId；来自修改操作时携带原 requestId/operationId 和 epoch。字段缺失保持 null，不记录原生错误全文、输入、路径或凭据。`harness.operation.started/completed` 记录修改执行及持久回执的 committed/not-committed/unknown；`harness.native.completed` 记录原生线程创建、恢复和归档等成功。`harness.native.started/stopping/stopped` 记录子进程生命周期、停止原因、回收结果及退出码；子进程终止不证明外部写入者释放锁。`HARNESS_SESSION_BUSY` 表示其他原生实例持有会话写入锁；`HARNESS_INVALID_PARAMS` 对应 -32602，其他未识别原生错误保留 `HARNESS_RPC_ERROR`。读取历史成功不代表能恢复写入。
 - Codex 后台可能在客户端离开后继续保留会话；写锁不证明某个前台客户端仍在使用，持久化 source 字段也不能识别当前锁持有者。锁拒绝后保留输入，不删除锁文件或强制并发写入。
 - `harness_session_info` 与会话历史返回可选 `session.writerLock`，这是独立于历史占用错误的只读 Linux 锁检查：`status=held/not-held/unknown`、`checkedAt`、持有者 `owner.pid/uid/processStartedAt`，可选 `lockFileModifiedAt` 和安全错误码。锁文件设备号与 inode 对照 `/proc/locks` 的实际 FLOCK WRITE，复查持有者变化；文件存在不代表被锁，准确取得锁的时间无法获知，`acquiredAt=null`，不得拿文件修改或进程启动时间代替。旧观察不证明当前占用，失败指令仍须用户重新提交。`harness.writer_lock.observed` 保留操作身份、会话、阶段、结果、PID/UID、错误码及耗时，不输出物理路径、命令行或正文；权限不足、锁表超限和检查变化返回 unknown，不阻断普通会话读取。

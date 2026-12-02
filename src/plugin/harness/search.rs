@@ -56,11 +56,11 @@ async fn collect<'a>(
         let page = list(listing.clone()).await?;
         for session in page["sessions"].as_array().ok_or_else(Error::internal)? {
             if mode == "title" {
-                if session["title"]
-                    .as_str()
-                    .is_some_and(|title| query.matches(title))
+                let agent = &session["subagent"];
+                if [&session["title"], &agent["parentTitle"], &agent["nickname"]]
+                    .into_iter().filter_map(Value::as_str).any(|title| query.matches(title))
                 {
-                    matches.push(json!({"sessionId":session["id"],"title":session["title"],"summary":session["title"],"updatedAt":session["updatedAt"]}));
+                    matches.push(json!({"sessionId":session["id"],"title":session["title"],"summary":session["title"],"updatedAt":session["updatedAt"],"subagent":agent}));
                 }
             } else {
                 search_history(
@@ -123,7 +123,7 @@ async fn search_history<'a>(
                     continue;
                 }
                 matches.push(json!({"sessionId":session["id"],"title":session["title"],"updatedAt":session["updatedAt"],
-                    "turnId":if item["turnId"].is_string() {&item["turnId"]} else {&turn["id"]},"itemId":item["id"],"summary":excerpt(&text, query.anchor())}));
+                    "subagent":session["subagent"],"turnId":if item["turnId"].is_string() {&item["turnId"]} else {&turn["id"]},"itemId":item["id"],"summary":excerpt(&text, query.anchor())}));
                 if matches.len() >= 100 {
                     *truncated = true;
                     return Ok(());

@@ -1,6 +1,8 @@
 //! Codex-specific session semantics and native app-server protocol.
 #[path = "codex/local_catalog.rs"]
 mod local_catalog;
+#[path = "codex/subagents.rs"]
+mod subagents;
 #[path = "codex/titles.rs"]
 pub(super) mod titles;
 use super::{
@@ -172,17 +174,11 @@ impl Codex {
             "sortKey":"updated_at"}),
             )
             .await?;
-        let sessions = result["data"]
-            .as_array()
-            .ok_or_else(Error::internal)?
-            .iter()
-            .filter(|thread| {
-                thread["cwd"]
-                    .as_str()
-                    .is_some_and(|cwd| self.authorized(cwd))
-            })
-            .map(|thread| self.session(&self.runtime_thread(bridge, thread)))
-            .collect::<Vec<_>>();
+        let rows: Vec<Value> = result["data"].as_array().ok_or_else(Error::internal)?
+            .iter().filter(|thread| thread["cwd"].as_str().is_some_and(|cwd| self.authorized(cwd)))
+            .cloned().collect();
+        let sessions = self.decorate_subagents(&rows).await.into_iter()
+            .map(|thread| self.session(&self.runtime_thread(bridge, &thread))).collect::<Vec<_>>();
         Ok(json!({"sessions":sessions,"nextCursor":result["nextCursor"]}))
     }
     fn session(&self, thread: &Value) -> Value {
@@ -190,7 +186,8 @@ impl Codex {
         if let Some(fields) = metadata.as_object_mut() {
             fields.remove("turns");
         }
-        json!({"id":thread["id"],"title":super::presentation::session_title(thread),
+        let agent = thread.get("subagent").cloned().unwrap_or_else(|| subagents::metadata(thread));
+        json!({"id":thread["id"],"title":super::presentation::session_title(thread),"subagent":agent,
             "loaded":thread["status"]["type"] != "notLoaded",
             "cwd":thread["cwd"],"status":thread["status"]["type"],"statusDetails":thread["status"],"createdAt":super::presentation::time_ms(&thread["createdAt"]),
             "updatedAt":super::presentation::time_ms(&thread["updatedAt"]),
@@ -204,18 +201,7 @@ impl Codex {
             "resumable":thread["cwd"].as_str().is_some_and(|cwd| self.authorized(cwd)),"native":metadata})
     }
     pub(super) fn authorized(&self, cwd: &str) -> bool {
-        if let Some(runtime) = &self.runtime {
-            return runtime.resolve_cwd(cwd).is_ok();
-        }
-        std::path::Path::new(cwd)
-            .canonicalize()
-            .ok()
-            .is_some_and(|path| {
-                self.config
-                    .workspaces
-                    .iter()
-                    .any(|w| path.starts_with(&w.path))
-            })
+        authorized_cwd(&self.config, self.runtime.as_deref(), cwd)
     }
     fn require_session_cwd(&self, bridge:&Bridge, cwd:&str)->Result<(),Error> {
         if let Some(runtime)=&self.runtime {
@@ -630,6 +616,7 @@ impl Codex {
         {
             return Err(Error::forbidden("EACCES"));
         }
+        let thread = self.decorate_subagents(&[thread]).await.pop().ok_or_else(Error::internal)?;
         Ok(self.runtime_thread(bridge, &thread))
     }
     fn runtime_thread(&self, bridge: &Bridge, thread: &Value) -> Value {
@@ -1191,4 +1178,10 @@ mod persisted_head_tests {
         restore_history_head(&mut pending, &json!({}));
         assert!(pending["lastTurnId"].is_null());
     }
+}
+
+fn authorized_cwd(config: &ProfileConfig, runtime: Option<&crate::plugin::projects::runtime::ProjectRuntime>, cwd: &str) -> bool {
+    if let Some(runtime) = runtime { return runtime.resolve_cwd(cwd).is_ok(); }
+    std::path::Path::new(cwd).canonicalize().ok()
+        .is_some_and(|path| config.workspaces.iter().any(|workspace| path.starts_with(&workspace.path)))
 }

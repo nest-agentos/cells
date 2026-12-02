@@ -40,6 +40,8 @@ fn database(home: &Path) -> Result<Connection, Error> {
     db.busy_timeout(Duration::from_millis(100))
         .map_err(storage)?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS titles (id TEXT PRIMARY KEY, name TEXT NOT NULL, source_offset INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS subagents (id TEXT PRIMARY KEY, parent_id TEXT NOT NULL, nickname TEXT);
+        CREATE INDEX IF NOT EXISTS subagents_parent ON subagents(parent_id);
         CREATE TABLE IF NOT EXISTS cursor (id INTEGER PRIMARY KEY CHECK (id=1), device INTEGER NOT NULL, inode INTEGER NOT NULL, offset INTEGER NOT NULL);")
         .map_err(storage)?;
     Ok(db)
@@ -188,6 +190,24 @@ pub(super) fn decorate(home: &Path, rows: &mut [Value]) {
             }
         }
     }
+}
+
+pub(super) fn index_subagents(home: &Path, rows: &[Value]) {
+    report("index-subagents", || {
+        let mut db = database(home)?;
+        let tx = db.transaction().map_err(storage)?;
+        {
+            let mut insert = tx.prepare("INSERT INTO subagents VALUES(?1,?2,?3)
+                ON CONFLICT(id) DO UPDATE SET parent_id=excluded.parent_id,nickname=excluded.nickname
+                WHERE parent_id<>excluded.parent_id OR nickname IS NOT excluded.nickname").map_err(storage)?;
+            for row in rows {
+                if let (Some(id), Some(parent)) = (row["id"].as_str(), row["subagent"]["parentSessionId"].as_str()) {
+                    insert.execute(params![id, parent, row["subagent"]["nickname"].as_str()]).map_err(storage)?;
+                }
+            }
+        }
+        tx.commit().map_err(storage)
+    });
 }
 
 pub(in crate::plugin::harness) fn schedule(home: &Path, stage: &'static str) {
