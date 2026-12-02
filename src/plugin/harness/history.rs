@@ -44,10 +44,11 @@ pub async fn read(
     before: Option<u64>,
     summary: bool,
     bounded_context: bool,
+    compact: bool,
 ) -> Result<Value, Error> {
     let home = home.to_owned();
     let path = path.to_owned();
-    tokio::task::spawn_blocking(move || read_log_impl(&home, &path, before, summary, bounded_context))
+    tokio::task::spawn_blocking(move || read_log_impl(&home, &path, before, summary, bounded_context, compact))
         .await
         .map_err(|_| Error::internal())?
 }
@@ -82,9 +83,9 @@ pub(super) fn open_log(home: &Path, path: &str) -> Result<std::fs::File, Error> 
 }
 #[cfg(test)]
 fn read_log(home: &Path, path: &str, before: Option<u64>, summary: bool) -> Result<Value, Error> {
-    read_log_impl(home, path, before, summary, false)
+    read_log_impl(home, path, before, summary, false, false)
 }
-fn read_log_impl(home: &Path, path: &str, before: Option<u64>, summary: bool, bounded_context: bool) -> Result<Value, Error> {
+fn read_log_impl(home: &Path, path: &str, before: Option<u64>, summary: bool, bounded_context: bool, compact: bool) -> Result<Value, Error> {
     let mut file = open_log(home, path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
@@ -94,17 +95,20 @@ fn read_log_impl(home: &Path, path: &str, before: Option<u64>, summary: bool, bo
     if end > metadata.len() {
         return Err(Error::invalid());
     }
-    let start = end.saturating_sub(8 * 1024 * 1024);
+    let start = end.saturating_sub(if compact {512 * 1024} else {8 * 1024 * 1024});
     file.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
     (&mut file).take(end - start).read_to_end(&mut bytes)?;
+    if compact && start > 0 && bytes.iter().filter(|byte| **byte == b'\n').take(2).count() < 2 {
+        return read_log_impl(home, path, before, summary, bounded_context, false);
+    }
     let first = complete_lines(&bytes, start)?
         .first()
         .map(|(at, _)| *at)
         .unwrap_or(start);
     let (prior, context_bytes) = prior_turn_bounded(&mut file, first, bounded_context)?;
-    let mut result = page(&bytes, start, prior, summary)?;
-    if bounded_context {result["scan"] = json!({"historyBytes": bytes.len(), "contextBytes": context_bytes});}
+    let mut result = page(&bytes, start, prior, summary, if compact {36} else {100})?;
+    if bounded_context || compact {result["scan"] = json!({"historyBytes": bytes.len(), "contextBytes": context_bytes});}
     Ok(result)
 }
 fn context(record: &Value) -> Option<String> {
@@ -176,6 +180,7 @@ struct Page {
     items: Vec<Value>,
     terminals: Vec<Value>,
     budget: usize,
+    limit: usize,
     next: u64,
     recovery: Recovery,
 }
@@ -232,7 +237,7 @@ impl Page {
         if size > 2 * 1024 * 1024 {
             return Err(Error::too_large("HARNESS_HISTORY_ITEM_TOO_LARGE"));
         }
-        if size > self.budget || self.items.len() + self.terminals.len() >= 100 {
+        if size > self.budget || self.items.len() + self.terminals.len() >= self.limit {
             return Ok(false);
         }
         self.budget -= size;
@@ -340,12 +345,13 @@ fn record_item(record: &Value, at: u64, turn: Option<&str>) -> Option<Value> {
         .or(turn));
     Some(entry)
 }
-fn page(bytes: &[u8], start: u64, turn: Option<String>, summary: bool) -> Result<Value, Error> {
+fn page(bytes: &[u8], start: u64, turn: Option<String>, summary: bool, limit: usize) -> Result<Value, Error> {
     let (entries, executed_model) = entries(complete_lines(bytes, start)?, turn, summary);
     let mut page = Page {
         items: Vec::new(),
         terminals: Vec::new(),
         budget: 2 * 1024 * 1024,
+        limit,
         next: entries.first().map(|(at, _)| *at).unwrap_or(start),
         recovery: Recovery::default(),
     };
@@ -420,7 +426,7 @@ mod tests {
             json!({"type":"turn_context","payload":{"turn_id":"current","model":"gpt-example","effort":"high"}}),
             json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"current"}}),
         ]);
-        let history = page(bytes.as_bytes(), 0, None, true).unwrap();
+        let history = page(bytes.as_bytes(), 0, None, true, 100).unwrap();
         assert_eq!(history["executedModel"], json!({
             "turnId":"current","selection":{"modelId":"gpt-example","reasoningEffort":"high"}
         }));
@@ -438,7 +444,7 @@ mod tests {
             json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"explicit"}}),
         ]);
         let bytes = format!("{head}{}\n{{broken\n[]\n{tail}", "\0".repeat(286));
-        let result = page(bytes.as_bytes(), 0, None, true).unwrap();
+        let result = page(bytes.as_bytes(), 0, None, true, 100).unwrap();
         let items = result["turns"][0]["items"].as_array().unwrap();
         assert_eq!(items.len(), 3);
         assert_eq!(items[0]["turnId"], "old");
@@ -453,6 +459,35 @@ mod tests {
         assert_eq!(result["recovery"]["skippedBytes"], 298);
         assert!(result["nextCursor"].is_null());
     }
+    #[test]
+    fn compact_history_bounds_the_tail_and_pages_older_messages_without_gaps() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join("sessions")).unwrap();
+        let path = home.path().join("sessions/compact.jsonl");
+        let mut log = String::new();
+        for i in 0..180 {
+            log.push_str(&records(&[
+                json!({"type":"turn_context","payload":{"turn_id":format!("turn-{i}")}}),
+                json!({"type":"response_item","payload":{"type":"message","role":"assistant",
+                    "id":format!("item-{i}"),"content":[{"text":"x".repeat(4 * 1024)}]}}),
+            ]));
+        }
+        std::fs::write(&path, &log).unwrap();
+        let path = path.to_str().unwrap();
+        let first = read_log_impl(home.path(), path, None, true, false, true).unwrap();
+        let items = first["turns"][0]["items"].as_array().unwrap();
+        let standard = read_log(home.path(), path, None, true).unwrap();
+        assert_eq!(first["scan"]["historyBytes"], 512 * 1024);
+        assert_eq!(items.len(), 36);
+        assert_eq!(standard["turns"][0]["items"].as_array().unwrap().len(), 100);
+        assert!(serde_json::to_vec(&first).unwrap().len() < serde_json::to_vec(&standard).unwrap().len() / 2);
+        assert_eq!(items[0]["id"], "item-144");
+        assert_eq!(items[35]["turnId"], "turn-179");
+        let cursor = first["nextCursor"].as_str().unwrap().parse().unwrap();
+        let previous = read_log(home.path(), path, Some(cursor), true).unwrap();
+        assert_eq!(previous["turns"][0]["items"].as_array().unwrap().last().unwrap()["id"], "item-143");
+    }
+
     #[test]
     fn recovery_pages_advance_without_modifying_the_log() {
         let home = tempfile::tempdir().unwrap();
@@ -548,7 +583,7 @@ mod tests {
             json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"text":"Done"}]}}),
         ]);
         for summary in [false, true] {
-            let result = page(bytes.as_bytes(), 0, None, summary).unwrap();
+            let result = page(bytes.as_bytes(), 0, None, summary, 100).unwrap();
             let turns = result["turns"].as_array().unwrap();
             assert_eq!(turns.len(), 3);
             assert_eq!(
@@ -686,7 +721,7 @@ mod tests {
             .iter()
             .map(|record| format!("{record}\n"))
             .collect::<String>();
-        let result = page(bytes.as_bytes(), 0, None, true).unwrap();
+        let result = page(bytes.as_bytes(), 0, None, true, 100).unwrap();
         let items = result["turns"][0]["items"].as_array().unwrap();
         assert_eq!(items.len(), 4);
         assert_eq!(items[0]["turnId"], "first");

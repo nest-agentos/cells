@@ -792,6 +792,7 @@ impl Codex {
             cursor,
             args["toolDetail"] == "summary",
             args["digestProjection"] == true,
+            cursor.is_none() && args["historyWindow"] == "compact" && args["digestProjection"] != true,
         )
         .await
     }
