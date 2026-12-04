@@ -1,3 +1,4 @@
+use super::archive::{self, Archive};
 use super::mutation_queue::{MutationGuard, MutationQueues};
 use super::receipts::{ReceiptScope, Receipts, Reservation};
 use super::{config::ProfileConfig, driver_slot::DriverSlot, HarnessPlugins};
@@ -26,6 +27,7 @@ pub struct Harnesses {
 pub(super) struct Profile {
     pub(super) driver: DriverSlot,
     receipts: ReceiptScope,
+    archive: Option<Archive>,
     mutations: MutationQueues,
     context_id: String,
     executions: super::execution_state::ExecutionState,
@@ -87,11 +89,14 @@ impl Harnesses {
                     &json!(["installation", config.id]).to_string(),
                     &epoch,
                 )?;
+                let driver = DriverSlot::new(plugins.clone(), config.clone(), None)?;
+                let archive = open_archive(archive::managed(&driver.descriptor()), &config, json!(["installation", config.id]))?;
                 Ok((
                     config.id.clone(),
                     Arc::new(Profile {
-                        driver: DriverSlot::new(plugins.clone(), config, None)?,
+                        driver,
                         receipts: scope,
+                        archive,
                         mutations: MutationQueues::default(),
                         context_id,
                         executions,
@@ -153,6 +158,11 @@ impl Harnesses {
             .iter()
             .map(|config| {
                 let mut descriptor = self.profiles[&config.id].driver.descriptor();
+                if self.profiles[&config.id].archive.is_some() {
+                    descriptor["capabilities"]["archive"] = json!(true);
+                    descriptor["capabilities"]["unarchive"] = json!(true);
+                }
+                descriptor["capabilities"]["manageSessions"] = json!(true);
                 descriptor["contextId"] = json!(self.profiles[&config.id].context_id);
                 if descriptor["capabilities"]["slashCommands"] == true {
                     descriptor["capabilities"]["commandOutputs"] = json!(true);
@@ -187,6 +197,7 @@ impl Harnesses {
             .find(|p| p.id == id || p.aliases.iter().any(|alias| alias == id))
             .ok_or_else(|| Error::not_found("ENOENT"))?;
         args["profileId"] = json!(profile.id);
+        args.as_object_mut().ok_or_else(Error::invalid)?.remove("_cellsArchive");
         Ok(args)
     }
     pub async fn authorized_call(
@@ -284,6 +295,10 @@ impl Harnesses {
         if name == "harness_command_output" {
             self.check_epoch(&args)?;
             return profile.receipts.output(args, self.epoch.clone()).await;
+        }
+        if name == "harness_manage_sessions" {
+            self.check_epoch(&args)?;
+            return profile.manage_sessions(args).await;
         }
         if is_mutation(name) {
             self.check_epoch(&args)?;
@@ -400,6 +415,8 @@ impl Harnesses {
                 key.clone(),
                 Arc::new(Profile {
                     activity_scope,
+                    archive: open_archive(self.profiles[&config.id].archive.is_some(), &config, json!(["project", runtime.project.owner, runtime.project.id, config.id]))
+                        .map_err(|_| Error::unavailable())?,
                     executions: super::execution_state::ExecutionState::open(
                         &config.home,
                         &json!([
@@ -472,7 +489,8 @@ impl Harnesses {
         if let Some(receipt) = self.retained(name, &args, &receipts).await? {
             return Ok(receipt);
         }
-        self.project_access(state, identity, &mut project, &args, is_mutation(name))?;
+        self.project_access(state, identity, &mut project, &args,
+            is_mutation(name) || name == "harness_manage_sessions")?;
         let context = crate::projects::context::for_harness(state, identity, &project, &args)?;
         let profile = self
             .project_profile(
@@ -641,7 +659,7 @@ impl Profile {
         let context = super::diagnostics::read_context(name, &args);
         let result = match self.driver.get() {
             Ok(driver) => {
-                super::diagnostics::scope(context.clone(), driver.read(name, args.clone())).await
+                super::diagnostics::scope(context.clone(), self.read_driver(&*driver, name, args.clone())).await
             }
             Err(error) => Err(error),
         };
@@ -651,6 +669,40 @@ impl Profile {
         });
         super::diagnostics::read_result(&context, &result, &args, started.elapsed());
         result
+    }
+    async fn read_driver(&self, driver: &dyn super::driver::HarnessDriver, name: &str, args: Value) -> Result<Value, Error> {
+        match &self.archive {
+            Some(archive) => archive.read(driver, name, args).await,
+            None => driver.read(name, args).await,
+        }
+    }
+    async fn manage_sessions(self: &Arc<Self>, mut args: Value) -> Result<Value, Error> {
+        use futures_util::{stream, StreamExt};
+        if args["readOnly"] == true {
+            return Err(Error::forbidden("EACCES"));
+        }
+        let (name, items) = super::management_batch::parse(&mut args)?;
+        let context = super::diagnostics::operation_context("harness_manage_sessions", &args);
+        let started = std::time::Instant::now();
+        let jobs = stream::iter(items.into_iter().map(|item| {
+            let args = args.clone();
+            async move { self.manage_item(name, args, item).await }
+        }));
+        // Native deletes can cascade. Keep a profile's requested deletes in order.
+        let count = if name == "harness_delete" { 1 } else { 4 };
+        let rows: Vec<_> = jobs.buffered(count).collect().await;
+        let result = json!({"items": rows});
+        super::diagnostics::operation_result(&context, &json!({"outcome":"completed"}), started.elapsed());
+        Ok(result)
+    }
+
+    async fn manage_item(self: &Arc<Self>, name: &str, mut args: Value, item: Value) -> Value {
+        args["sessionId"] = item["sessionId"].clone();
+        args["requestId"] = item["requestId"].clone();
+        let result = self.mutate(name, args).await.unwrap_or_else(|error| {
+            json!({"requestId":item["requestId"],"outcome":error.outcome.unwrap_or("not-committed"),"code":error.code})
+        });
+        json!({"sessionId": item["sessionId"], "receipt": result})
     }
     async fn mutate(self: &Arc<Self>, name: &str, args: Value) -> Result<Value, Error> {
         let id = string(&args, "requestId")?.to_owned();
@@ -742,6 +794,11 @@ impl Profile {
         dispatched: &mut bool,
     ) -> Result<Value, Error> {
         let driver = self.driver.get()?;
+        if let Some(archive) = &self.archive {
+            if matches!(name, "harness_archive" | "harness_unarchive") {
+                return archive.change(&*driver, args, name == "harness_archive", dispatched).await;
+            }
+        }
         self.executions.begin(name, args)?;
         match driver.execute_checked(name, &args).await {
             super::driver::NativeExecution::NotStarted(error) => Err(error),
@@ -992,6 +1049,12 @@ fn fingerprint(name: &str, args: &Value) -> String {
         )
     )
 }
+fn open_archive(enabled: bool, config: &ProfileConfig, scope: Value) -> Result<Option<Archive>, String> {
+    enabled
+        .then(|| Archive::open(&config.home, scope.to_string()).map_err(|_| "Harness archive storage unavailable".into()))
+        .transpose()
+}
+
 fn execution_args(name: &str, args: &Value) -> Value {
     let mut value = args.clone();
     if name == "harness_command" {

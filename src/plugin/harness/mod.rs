@@ -1,5 +1,6 @@
 //! Host harness profiles, separate from short-lived sandboxed shell commands.
 mod approval_policy;
+mod archive;
 #[path = "drivers/agy/mod.rs"]
 mod agy;
 mod context_identity;
@@ -30,6 +31,7 @@ mod runtime_heads;
 mod history;
 mod models;
 mod metrics;
+mod management_batch;
 mod plugins;
 mod presentation;
 mod receipts;

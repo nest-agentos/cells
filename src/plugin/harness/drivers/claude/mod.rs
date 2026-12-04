@@ -60,6 +60,9 @@ impl Claude {
         }
     }
     async fn catalog(&self, limit: Option<usize>) -> Result<history::Catalog, Error> {
+        self.catalog_filtered(limit, Value::Null).await
+    }
+    async fn catalog_filtered(&self, limit: Option<usize>, filter: Value) -> Result<history::Catalog, Error> {
         static WORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
         let permit = WORK
             .try_acquire()
@@ -68,7 +71,7 @@ impl Claude {
         let runtime = self.runtime.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            history::catalog(&config, runtime.as_deref(), limit)
+            history::catalog(&config, runtime.as_deref(), limit, &filter)
         })
         .await
         .map_err(|_| Error::internal())?
@@ -136,8 +139,9 @@ impl Claude {
         if offset > 8192 {
             return Err(Error::invalid());
         }
+        let filter = &args["_cellsArchive"];
         let mut sessions = self
-            .catalog(Some(offset + limit + live.len() + 1))
+            .catalog_filtered(Some(offset + limit + live.len() + 1), filter.clone())
             .await?
             .entries
             .into_iter()
@@ -149,7 +153,10 @@ impl Claude {
             })
             .collect::<BTreeMap<_, _>>();
         for session in live {
-            sessions.insert(session["id"].as_str().unwrap().into(), session);
+            let id = session["id"].as_str().unwrap();
+            if crate::harness::archive::visible(filter, id) {
+                sessions.insert(id.into(), session);
+            }
         }
         list_page(sessions.into_values().collect(), args)
     }
@@ -433,7 +440,7 @@ impl Claude {
         if args["archived"] == true {
             return Ok(json!({"matches":[],"truncated":false,"nextCursor":null}));
         }
-        let entries = self.catalog(None).await?.entries;
+        let entries = self.catalog_filtered(None, args["_cellsArchive"].clone()).await?.entries;
         let config = self.config.clone();
         let query = query.to_lowercase();
         let mode = mode.to_owned();

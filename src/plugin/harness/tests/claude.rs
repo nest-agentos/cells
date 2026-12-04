@@ -290,9 +290,9 @@ fn fixture(root: &std::path::Path) -> Harnesses {
     std::fs::write(&script, include_str!("fixtures/claude-sdk.py")).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     let home = root.join("native");
-    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
     let workspace = root.join("workspace");
-    std::fs::create_dir(&workspace).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
     let config:Config=toml::from_str(&format!("listen=\"127.0.0.1:0\"\nexecution=false\ntoken=\"claude-fixture-token-0123456789\"\n[[harnesses]]\nid=\"claude\"\nkind=\"claude\"\ncommand={script:?}\nhome={home:?}\n[[harnesses.workspaces]]\nid=\"workspace\"\npath={workspace:?}\n")).unwrap();
     Harnesses::new(
         cells::harness::config::validate(&config).unwrap(),
@@ -511,7 +511,7 @@ async fn sdk_roundtrips_native_history_receipts_approvals_questions_and_interrup
     let service = fixture(root.path());
     let descriptor = service.profiles();
     assert_eq!(descriptor["profiles"][0]["kind"], "claude");
-    assert_eq!(descriptor["profiles"][0]["capabilities"]["archive"], false);
+    assert_eq!(descriptor["profiles"][0]["capabilities"]["archive"], true);
     let created = mutate(
         &service,
         "harness_create",
@@ -672,8 +672,8 @@ async fn sdk_roundtrips_native_history_receipts_approvals_questions_and_interrup
             "archive",
             json!({"sessionId":id})
         )
-        .await["code"],
-        "ECAPABILITY"
+        .await["outcome"],
+        "committed"
     );
     service.close().await;
 }
@@ -1218,5 +1218,36 @@ async fn remembered_read_matches_only_identical_input_in_the_live_session() {
         }
         idle(&service, id).await;
     }
+    service.close().await;
+}
+
+#[tokio::test]
+async fn archive_batch_keeps_history_and_projects_visibility_across_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let service = fixture(root.path());
+    let id = mutate(&service, "harness_create", "archive-create", json!({"workspaceId":"workspace"}))
+        .await["result"]["session"]["id"].clone();
+    assert!(id.is_string());
+    assert_eq!(mutate(&service, "harness_turn", "archive-turn", json!({"sessionId":id,"prompt":"archive sample"})).await["outcome"], "committed");
+    idle(&service, &id).await;
+    let batch = json!({"epoch":"epoch","action":"archive","items":[
+        {"sessionId":id,"requestId":"archive-one"},
+        {"sessionId":"11111111-1111-4111-8111-111111111111","requestId":"archive-absent"}
+    ]});
+    let result = call(&service, "harness_manage_sessions", batch.clone()).await;
+    assert_eq!(result["items"][0]["receipt"]["outcome"], "committed");
+    assert_eq!(result["items"][1]["receipt"]["code"], "ENOENT");
+    assert_eq!(result, call(&service, "harness_manage_sessions", batch).await);
+    assert_eq!(call(&service, "harness_sessions", json!({})).await["sessions"], json!([]));
+    assert_eq!(call(&service, "harness_sessions", json!({"archived":true,"limit":1})).await["sessions"][0]["id"], id);
+    assert_eq!(call(&service, "harness_session_search", json!({"archived":true,"mode":"prompt","query":"archive sample"})).await["matches"][0]["sessionId"], id);
+    service.close().await;
+    drop(service);
+    let service = fixture(root.path());
+    let history = call(&service, "harness_session_read", json!({"sessionId":id})).await;
+    assert_eq!(history["session"]["archived"], true);
+    assert!(!history["turns"].as_array().unwrap().is_empty());
+    assert_eq!(mutate(&service, "harness_unarchive", "archive-restore", json!({"sessionId":id})).await["outcome"], "committed");
+    assert_eq!(call(&service, "harness_sessions", json!({"limit":1})).await["sessions"][0]["id"], id);
     service.close().await;
 }

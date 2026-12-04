@@ -176,6 +176,7 @@ pub fn catalog(
     config: &ProfileConfig,
     runtime: Option<&ProjectRuntime>,
     limit: Option<usize>,
+    filter: &Value,
 ) -> Result<Catalog, Error> {
     let home = Export::open(&config.home)?;
     let keys = keys(config, runtime)?;
@@ -196,7 +197,7 @@ pub fn catalog(
         started: Instant::now(),
     };
     scan.projects(&home, &directory, &keys)?;
-    scan.finish(&home, config, runtime, limit)
+    scan.finish(&home, config, runtime, limit, filter)
 }
 impl Scan {
     fn finish(
@@ -205,11 +206,15 @@ impl Scan {
         config: &ProfileConfig,
         runtime: Option<&ProjectRuntime>,
         limit: Option<usize>,
+        filter: &Value,
     ) -> Result<Catalog, Error> {
         self.candidates
             .sort_by(|a, b| b.modified.cmp(&a.modified).then(a.id.cmp(&b.id)));
         let mut visible = std::collections::HashSet::new();
         for candidate in std::mem::take(&mut self.candidates) {
+            if !crate::harness::archive::visible(filter, &candidate.id) {
+                continue;
+            }
             let previous = self.entries.len();
             self.inspect(home, candidate.path, &candidate.id, config, runtime)?;
             if self.entries.len() > previous {
