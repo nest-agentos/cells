@@ -1249,5 +1249,8 @@ async fn archive_batch_keeps_history_and_projects_visibility_across_restart() {
     assert!(!history["turns"].as_array().unwrap().is_empty());
     assert_eq!(mutate(&service, "harness_unarchive", "archive-restore", json!({"sessionId":id})).await["outcome"], "committed");
     assert_eq!(call(&service, "harness_sessions", json!({"limit":1})).await["sessions"][0]["id"], id);
+    assert_eq!(mutate(&service, "harness_archive", "archive-again", json!({"sessionId":id})).await["outcome"], "committed");
+    assert_eq!(mutate(&service, "harness_resume", "archive-resume", json!({"sessionId":id})).await["outcome"], "committed");
+    assert_eq!(call(&service, "harness_sessions", json!({"archived":true})).await["sessions"], json!([]));
     service.close().await;
 }

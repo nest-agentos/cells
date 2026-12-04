@@ -804,6 +804,11 @@ impl Profile {
             super::driver::NativeExecution::NotStarted(error) => Err(error),
             super::driver::NativeExecution::Dispatched(result) => {
                 *dispatched = true;
+                if result.is_ok() && matches!(name, "harness_resume" | "harness_turn" | "harness_steer" | "harness_command") {
+                    if let (Some(archive), Some(id)) = (&self.archive, args["sessionId"].as_str()) {
+                        archive.resume(id).await?;
+                    }
+                }
                 if name == "harness_create"
                     && args.get("approvalPolicy").and_then(Value::as_str) == Some(super::approval_policy::ALLOW_SESSION)
                 {

@@ -75,6 +75,24 @@ impl Archive {
             return Err(Error::busy());
         }
         *dispatched = true;
+        self.set(id, archived).await?;
+        value["session"]["archived"] = json!(archived);
+        Ok(value)
+    }
+
+    pub async fn resume(&self, id: &str) -> Result<(), Error> {
+        if !self
+            .store
+            .path(&self.scope)
+            .try_exists()
+            .map_err(|_| storage())?
+        {
+            return Ok(());
+        }
+        self.set(id.to_owned(), false).await
+    }
+
+    async fn set(&self, id: String, archived: bool) -> Result<(), Error> {
         self.access(move |db| {
             db.execute(
                 if archived {
@@ -88,9 +106,7 @@ impl Archive {
             Ok(())
         })
         .await
-        .map_err(|_| storage())?;
-        value["session"]["archived"] = json!(archived);
-        Ok(value)
+        .map_err(|_| storage())
     }
 
     pub async fn read(
